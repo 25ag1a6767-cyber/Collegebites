@@ -22,6 +22,55 @@ interface Props {
   canViewAudit?: boolean;
 }
 
+/** Explains *why* there is no forecast yet and how close the canteen is to the minimum data requirement. */
+const ForecastEmptyState: React.FC<{ forecast: any }> = ({ forecast }) => {
+  const required: number = Number(forecast?.minimum_required_days) || 7;
+  const available: number = Number(forecast?.historical_days_available) || 0;
+  const noModel = forecast?.reason === "no_model";
+  const pct = Math.min(100, Math.round((available / required) * 100));
+  const remaining = Math.max(0, required - available);
+
+  return (
+    <Card className={`p-5 text-sm ${noModel ? "border-emerald-200 bg-emerald-50 text-emerald-900" : "border-amber-200 bg-amber-50 text-amber-900"}`}>
+      <div className="font-bold">
+        {noModel ? "Ready to train your first forecast" : "Not enough sales history yet"}
+      </div>
+      <p className="mt-1 text-xs opacity-90">
+        {forecast?.message || "Insufficient historical data to generate a reliable forecast."}
+      </p>
+
+      <div className="mt-3" role="group" aria-label="Sales history progress">
+        <div className="flex items-center justify-between text-[11px] font-semibold">
+          <span>
+            {available} of {required} sales days collected
+          </span>
+          <span>{pct}%</span>
+        </div>
+        <div
+          className="mt-1 h-2 w-full overflow-hidden rounded-full bg-white/70"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={required}
+          aria-valuenow={Math.min(available, required)}
+        >
+          <div
+            className={`h-full rounded-full transition-all ${noModel ? "bg-emerald-600" : "bg-amber-500"}`}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+      </div>
+
+      <p className="mt-3 text-xs">
+        {noModel
+          ? "Use the Train / Refresh Forecast Model button above."
+          : `Only days with at least one paid (confirmed) order count. ${remaining} more trading ${
+              remaining === 1 ? "day is" : "days are"
+            } needed; 2–4 weeks of history gives noticeably better accuracy.`}
+      </p>
+    </Card>
+  );
+};
+
 export const ForecastingAssistantTab: React.FC<Props> = ({
   activeCanteenId,
   canTrainForecast = true,
@@ -180,9 +229,7 @@ export const ForecastingAssistantTab: React.FC<Props> = ({
               {getApiError(forecastErrObj, "Failed to load demand forecast data.")}
             </Card>
           ) : forecast?.status !== "ok" ? (
-            <Card className="p-6 border-amber-200 bg-amber-50 text-sm text-amber-900">
-              {forecast?.message || "Insufficient historical data to generate a reliable forecast."}
-            </Card>
+            <ForecastEmptyState forecast={forecast} />
           ) : (
             <div className="space-y-4">
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

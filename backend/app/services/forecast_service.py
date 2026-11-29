@@ -709,6 +709,28 @@ def list_forecast_models(db: Session, canteen_id: UUID) -> list[dict]:
     ]
 
 
+def _count_recent_sales_days(db: Session, canteen_id: UUID, *, window_days: int = 60) -> int:
+    """Lightweight count of distinct local calendar days with confirmed paid sales (for UI progress)."""
+    tz = get_college_tz()
+    local_today = today_college()
+    start_d = local_today - timedelta(days=max(7, window_days))
+    s_dt = datetime.combine(start_d, time.min, tzinfo=tz)
+    e_dt = datetime.combine(local_today, time.max, tzinfo=tz)
+    created_rows = db.scalars(
+        select(Order.created_at).where(
+            Order.canteen_id == canteen_id,
+            Order.payment_status == "CONFIRMED",
+            Order.created_at >= s_dt,
+            Order.created_at <= e_dt,
+        )
+    ).all()
+    days: set[date] = set()
+    for created_at in created_rows:
+        dt_utc = created_at.replace(tzinfo=timezone.utc) if created_at.tzinfo is None else created_at
+        days.add(dt_utc.astimezone(tz).date())
+    return len(days)
+
+
 def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days: int = 7) -> dict[str, Any]:
     canteen = db.get(Canteen, canteen_id)
     if not canteen:
@@ -721,12 +743,22 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
         .limit(1)
     )
     if not active_model:
+        days_available = _count_recent_sales_days(db, canteen_id)
+        enough = days_available >= MIN_HISTORICAL_DAYS
         return {
             "canteen_id": str(canteen_id),
             "canteen_name": canteen.name,
             "status": "insufficient_data",
+            # "no_model" = enough data exists but nobody has trained a model yet; "insufficient_data" = not enough sales days.
+            "reason": "no_model" if enough else "insufficient_data",
+            "historical_days_available": days_available,
+            "minimum_required_days": MIN_HISTORICAL_DAYS,
             "data_classification": "unavailable",
-            "message": "Insufficient historical data to generate a reliable forecast.",
+            "message": (
+                f"{days_available} days of sales data found. Click 'Train / Refresh Forecast Model' to generate the first forecast."
+                if enough
+                else "Insufficient historical data to generate a reliable forecast."
+            ),
             "active_model": None,
             "next_day_forecasts": [],
             "seven_day_forecasts": [],
