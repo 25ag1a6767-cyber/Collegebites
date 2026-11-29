@@ -2,14 +2,18 @@ import React, { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Activity,
   Bell,
   BellRing,
   Bot,
   ChefHat,
+  ChevronDown,
+  Clock,
   CreditCard,
   LayoutDashboard,
   LogIn,
   LogOut,
+  Menu as MenuIcon,
   Monitor,
   Package,
   QrCode,
@@ -18,7 +22,9 @@ import {
   Smartphone,
   Tv,
   User as UserIcon,
+  X as CloseIcon,
 } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import { api, getApiError } from "../../api/client";
 import { useRealtimeSync } from "../../hooks/useRealtimeSync";
 import { useAppStore } from "../../store/useAppStore";
@@ -27,6 +33,49 @@ import { enableBrowserPushNotifications, playOrderAlertChime, showBrowserNotific
 import { usePwaInstall } from "../../utils/pwa";
 import { BrandLogo, COLLEGEBITES_APP_ICON_SRC } from "../branding/BrandLogo";
 import { Badge, Button, Modal, crowdBadgeTone, useToast } from "../ui/Primitives";
+
+const ADMIN_ROLES = ["canteen_manager", "college_admin"];
+
+type OpsGroup = "Service" | "Management" | "Insights & Safety";
+
+interface OpsLink {
+  to: string;
+  label: string;
+  icon: LucideIcon;
+  group: OpsGroup;
+  /** Any-of role list. super_admin always passes (see isStaff in NavbarContent). */
+  roles: string[];
+}
+
+const OPS_GROUP_ORDER: OpsGroup[] = ["Service", "Management", "Insights & Safety"];
+
+// Single source of truth for every staff-only destination. Role rules mirror the previous hard-coded navbar.
+const STAFF_LINKS: OpsLink[] = [
+  { to: "/kitchen", label: "Kitchen", icon: ChefHat, group: "Service", roles: ["kitchen_staff", ...ADMIN_ROLES] },
+  { to: "/cashier", label: "Cashier POS", icon: CreditCard, group: "Service", roles: ["cashier", ...ADMIN_ROLES] },
+  { to: "/pickup", label: "Pickup Scan", icon: QrCode, group: "Service", roles: ["pickup_staff", "cashier", ...ADMIN_ROLES] },
+  { to: "/token-board", label: "Token Board", icon: Tv, group: "Service", roles: ["kitchen_staff", "pickup_staff", "cashier", ...ADMIN_ROLES] },
+  { to: "/admin", label: "Admin", icon: LayoutDashboard, group: "Management", roles: ADMIN_ROLES },
+  { to: "/command-center", label: "Command Center", icon: Activity, group: "Management", roles: ADMIN_ROLES },
+  { to: "/inventory", label: "Inventory", icon: Package, group: "Management", roles: ["inventory_manager", ...ADMIN_ROLES] },
+  {
+    to: "/staff",
+    label: "My Shifts",
+    icon: Clock,
+    group: "Management",
+    roles: ["kitchen_staff", "cashier", "pickup_staff", "inventory_manager", "food_safety_inspector", ...ADMIN_ROLES],
+  },
+  { to: "/assistant", label: "AI Ops & Forecasting", icon: Bot, group: "Insights & Safety", roles: ["food_safety_inspector", "kitchen_staff", "inventory_manager", ...ADMIN_ROLES] },
+  { to: "/food-safety", label: "Food Safety", icon: ShieldCheck, group: "Insights & Safety", roles: ["food_safety_inspector", "kitchen_staff", "inventory_manager", ...ADMIN_ROLES] },
+];
+
+// Kiosk is gated by a college setting, not by role.
+const KIOSK_LINK: OpsLink = { to: "/kiosk", label: "Kiosk Mode", icon: Monitor, group: "Insights & Safety", roles: [] };
+
+const navLinkCls = (active: boolean) =>
+  `rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+    active ? "bg-slate-100 text-[#76010d]" : "text-slate-700 hover:bg-slate-100"
+  }`;
 
 export const Navbar: React.FC = () => {
   const location = useLocation();
@@ -50,6 +99,8 @@ const NavbarContent: React.FC = () => {
   const [notifOpen, setNotifOpen] = useState(false);
   const [installOpen, setInstallOpen] = useState(false);
   const [opsMenuOpen, setOpsMenuOpen] = useState(false);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const opsRef = useRef<HTMLDivElement>(null);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof window !== "undefined" && "Notification" in window ? Notification.permission : "unsupported"
   );
@@ -145,6 +196,92 @@ const NavbarContent: React.FC = () => {
   const roles = new Set(user?.roles || []);
   const isStaff = (r: string[]) => roles.has("super_admin") || r.some((x) => roles.has(x));
 
+  const pathname = location.pathname;
+  const isActive = (to: string) => pathname === to || pathname.startsWith(`${to}/`);
+
+  const staffItems = STAFF_LINKS.filter((l) => isStaff(l.roles));
+  const opsItems = college?.kiosk_enabled ? [...staffItems, KIOSK_LINK] : staffItems;
+  const opsGroups = OPS_GROUP_ORDER.map((group) => ({ group, items: opsItems.filter((i) => i.group === group) })).filter(
+    (g) => g.items.length > 0
+  );
+  // Customers (no staff links) and users with only 1-2 destinations get plain inline links instead of a dropdown.
+  const inlineOps = staffItems.length === 0 || opsItems.length <= 2;
+  const opsActive = opsItems.some((i) => isActive(i.to));
+
+  // Close menus on navigation, outside click and Escape.
+  useEffect(() => {
+    setOpsMenuOpen(false);
+    setMobileOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!opsMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (opsRef.current && !opsRef.current.contains(e.target as Node)) setOpsMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpsMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [opsMenuOpen]);
+
+  const opsGroupList = (
+    <div className="space-y-2" role="none">
+      {opsGroups.map(({ group, items }) => (
+        <div key={group} role="none">
+          <div className="px-2.5 pb-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">{group}</div>
+          <div className="space-y-0.5" role="none">
+            {items.map((item) => {
+              const Icon = item.icon;
+              const active = isActive(item.to);
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  role="menuitem"
+                  aria-current={active ? "page" : undefined}
+                  className={`flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors ${
+                    active ? "bg-[#fdf8f0] text-[#76010d]" : "text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  <Icon className={`h-3.5 w-3.5 ${active ? "text-[#76010d]" : "text-slate-500"}`} />
+                  {item.label}
+                </Link>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+
+  const canteenSelect = canteens.length > 0 && (
+    <>
+      <select
+        value={activeCanteen?.id || ""}
+        onChange={(e) => setSelectedCanteen(e.target.value)}
+        className="bg-transparent text-xs font-bold text-slate-800 focus:outline-none"
+        aria-label="Select Canteen"
+      >
+        {canteens.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.name}
+          </option>
+        ))}
+      </select>
+      {activeCanteen && (
+        <Badge tone={crowdBadgeTone(activeCanteen.crowd_level)}>
+          {activeCanteen.crowd_level.replace("_", " ")} • ~{activeCanteen.estimated_wait_minutes}m
+        </Badge>
+      )}
+    </>
+  );
+
   return (
     <>
     <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur-md no-print">
@@ -162,164 +299,88 @@ const NavbarContent: React.FC = () => {
 
           {canteens.length > 0 && (
             <div className="hidden md:flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5">
-              <select
-                value={activeCanteen?.id || ""}
-                onChange={(e) => setSelectedCanteen(e.target.value)}
-                className="bg-transparent text-xs font-bold text-slate-800 focus:outline-none"
-                aria-label="Select Canteen"
-              >
-                {canteens.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-              {activeCanteen && (
-                <Badge tone={crowdBadgeTone(activeCanteen.crowd_level)}>
-                  {activeCanteen.crowd_level.replace("_", " ")} • ~{activeCanteen.estimated_wait_minutes}m
-                </Badge>
-              )}
+              {canteenSelect}
             </div>
           )}
         </div>
 
-        <nav aria-label="Main navigation" className="flex flex-wrap items-center gap-1.5">
-          <Link to="/" className="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100">
+        <nav aria-label="Main navigation" className="hidden md:flex flex-wrap items-center gap-1.5">
+          <Link to="/" aria-current={pathname === "/" ? "page" : undefined} className={navLinkCls(pathname === "/")}>
             Menu
           </Link>
-          <Link to="/campus-hub" className="rounded-lg bg-[#fdf8f0] border border-[#76010d]/20 px-2.5 py-1.5 text-xs font-bold text-[#76010d] hover:bg-[#fdedce]">
+          <Link
+            to="/campus-hub"
+            aria-current={isActive("/campus-hub") ? "page" : undefined}
+            className={`rounded-lg border px-2.5 py-1.5 text-xs font-bold text-[#76010d] transition-colors ${
+              isActive("/campus-hub") ? "bg-[#fdedce] border-[#76010d]/40" : "bg-[#fdf8f0] border-[#76010d]/20 hover:bg-[#fdedce]"
+            }`}
+          >
             Campus Live &amp; Voice
           </Link>
-          <Link to="/orders" className="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100">
+          <Link to="/orders" aria-current={isActive("/orders") ? "page" : undefined} className={navLinkCls(isActive("/orders"))}>
             {user ? "My Orders & Receipts" : "My Receipts"}
           </Link>
-          <Link to="/support" className="rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100">
+          <Link to="/support" aria-current={isActive("/support") ? "page" : undefined} className={navLinkCls(isActive("/support"))}>
             Support
           </Link>
-          {isStaff(["canteen_manager", "college_admin"]) ? (
-            <>
-              <Link
-                to="/admin"
-                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
-              >
-                <LayoutDashboard className="h-3.5 w-3.5" /> Admin
-              </Link>
-              <Link
-                to="/command-center"
-                className="inline-flex items-center gap-1 rounded-lg bg-[#76010d] px-2.5 py-1.5 text-xs font-bold text-white hover:bg-[#5d010a]"
-              >
-                <Bot className="h-3.5 w-3.5" /> Command Center
-              </Link>
-              <Link
-                to="/kitchen"
-                className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
-              >
-                <ChefHat className="h-3.5 w-3.5" /> Kitchen
-              </Link>
-              <Link
-                to="/cashier"
-                className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-800 hover:bg-sky-100"
-              >
-                <CreditCard className="h-3.5 w-3.5" /> Cashier POS
-              </Link>
-              <Link
-                to="/inventory"
-                className="inline-flex items-center gap-1 rounded-lg bg-purple-50 px-2.5 py-1.5 text-xs font-semibold text-purple-800 hover:bg-purple-100"
-              >
-                <Package className="h-3.5 w-3.5" /> Inventory
-              </Link>
-              <div className="relative">
+
+          {opsItems.length > 0 &&
+            (inlineOps ? (
+              opsItems.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    aria-current={isActive(item.to) ? "page" : undefined}
+                    className={`inline-flex items-center gap-1 ${navLinkCls(isActive(item.to))}`}
+                  >
+                    <Icon className="h-3.5 w-3.5" /> {item.label}
+                  </Link>
+                );
+              })
+            ) : (
+              <div ref={opsRef} className="relative">
                 <button
                   type="button"
                   onClick={() => setOpsMenuOpen((o) => !o)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                  aria-haspopup="menu"
+                  aria-expanded={opsMenuOpen}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                    opsActive || opsMenuOpen
+                      ? "bg-[#76010d] text-white"
+                      : "bg-slate-900 text-white hover:bg-slate-800"
+                  }`}
                 >
-                  More Ops ▾
+                  <LayoutDashboard className="h-3.5 w-3.5" />
+                  Operations
+                  <span className="rounded-full bg-white/20 px-1.5 text-[10px]">{opsItems.length}</span>
+                  <ChevronDown className={`h-3 w-3 transition-transform ${opsMenuOpen ? "rotate-180" : ""}`} />
                 </button>
                 {opsMenuOpen && (
                   <div
-                    onMouseLeave={() => setOpsMenuOpen(false)}
-                    className="absolute right-0 mt-1.5 w-44 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg z-50 text-xs space-y-0.5"
+                    role="menu"
+                    aria-label="Operations"
+                    className="absolute right-0 mt-1.5 w-64 rounded-2xl border border-slate-200 bg-white p-2 shadow-xl z-50"
                   >
-                    <Link to="/token-board" onClick={() => setOpsMenuOpen(false)} className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-700 hover:bg-slate-100">
-                      <Tv className="h-3.5 w-3.5 text-[#76010d]" /> Token Board
-                    </Link>
-                    <Link to="/pickup" onClick={() => setOpsMenuOpen(false)} className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-700 hover:bg-slate-100">
-                      <QrCode className="h-3.5 w-3.5 text-emerald-700" /> Pickup Scan
-                    </Link>
-                    <Link to="/food-safety" onClick={() => setOpsMenuOpen(false)} className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-700 hover:bg-slate-100">
-                      <ShieldCheck className="h-3.5 w-3.5 text-teal-700" /> Food Safety
-                    </Link>
-                    <Link to="/assistant" onClick={() => setOpsMenuOpen(false)} className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-700 hover:bg-slate-100">
-                      <Bot className="h-3.5 w-3.5 text-indigo-700" /> AI Ops
-                    </Link>
-                    <Link to="/staff" onClick={() => setOpsMenuOpen(false)} className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-700 hover:bg-slate-100">
-                      My Shifts
-                    </Link>
-                    {college?.kiosk_enabled && (
-                      <Link to="/kiosk" onClick={() => setOpsMenuOpen(false)} className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-slate-700 hover:bg-slate-100">
-                        <Monitor className="h-3.5 w-3.5" /> Kiosk Mode
-                      </Link>
-                    )}
+                    {opsGroupList}
                   </div>
                 )}
               </div>
-            </>
-          ) : (
-            <>
-              {isStaff(["canteen_manager", "kitchen_staff", "pickup_staff", "cashier", "college_admin"]) && (
-                <Link
-                  to="/token-board"
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#fdf8f0] border border-[#76010d]/25 px-2.5 py-1.5 text-xs font-bold text-[#76010d] hover:bg-[#fdedce]"
-                >
-                  <Tv className="h-3.5 w-3.5" /> Token Board
-                </Link>
-              )}
-              {isStaff(["kitchen_staff"]) && (
-                <Link to="/kitchen" className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100">
-                  <ChefHat className="h-3.5 w-3.5" /> Kitchen
-                </Link>
-              )}
-              {isStaff(["cashier"]) && (
-                <Link to="/cashier" className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1.5 text-xs font-semibold text-sky-800 hover:bg-sky-100">
-                  <CreditCard className="h-3.5 w-3.5" /> Cashier POS
-                </Link>
-              )}
-              {isStaff(["pickup_staff", "cashier"]) && (
-                <Link to="/pickup" className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100">
-                  <QrCode className="h-3.5 w-3.5" /> Pickup Scan
-                </Link>
-              )}
-              {isStaff(["inventory_manager"]) && (
-                <Link to="/inventory" className="inline-flex items-center gap-1 rounded-lg bg-purple-50 px-2.5 py-1.5 text-xs font-semibold text-purple-800 hover:bg-purple-100">
-                  <Package className="h-3.5 w-3.5" /> Inventory
-                </Link>
-              )}
-              {isStaff(["food_safety_inspector", "kitchen_staff", "inventory_manager"]) && (
-                <Link to="/food-safety" className="inline-flex items-center gap-1 rounded-lg bg-teal-50 px-2.5 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100">
-                  <ShieldCheck className="h-3.5 w-3.5" /> Food Safety
-                </Link>
-              )}
-              {isStaff(["food_safety_inspector", "kitchen_staff", "inventory_manager"]) && (
-                <Link to="/assistant" className="inline-flex items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100">
-                  <Bot className="h-3.5 w-3.5" /> AI Ops
-                </Link>
-              )}
-              {isStaff(["kitchen_staff", "cashier", "pickup_staff", "inventory_manager", "food_safety_inspector"]) && (
-                <Link to="/staff" className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-200">
-                  My Shifts
-                </Link>
-              )}
-              {college?.kiosk_enabled && (
-                <Link to="/kiosk" className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100">
-                  <Monitor className="h-3.5 w-3.5" /> Kiosk
-                </Link>
-              )}
-            </>
-          )}
+            ))}
         </nav>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setMobileOpen((o) => !o)}
+            aria-label={mobileOpen ? "Close menu" : "Open menu"}
+            aria-expanded={mobileOpen}
+            aria-controls="mobile-menu"
+            className="md:hidden inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100"
+          >
+            {mobileOpen ? <CloseIcon className="h-4 w-4" /> : <MenuIcon className="h-4 w-4" />}
+          </button>
           {!pwa.installed && (
             <Button
               variant="ghost"
@@ -497,6 +558,34 @@ const NavbarContent: React.FC = () => {
           )}
         </div>
       </div>
+
+      {mobileOpen && (
+        <div id="mobile-menu" className="md:hidden max-h-[75vh] space-y-3 overflow-y-auto border-t border-slate-200 bg-white px-4 py-3">
+          {canteens.length > 0 && (
+            <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2">{canteenSelect}</div>
+          )}
+          <div className="grid grid-cols-2 gap-1.5">
+            {[
+              { to: "/", label: "Menu", active: pathname === "/" },
+              { to: "/campus-hub", label: "Campus Live & Voice", active: isActive("/campus-hub") },
+              { to: "/orders", label: user ? "My Orders" : "My Receipts", active: isActive("/orders") },
+              { to: "/support", label: "Support", active: isActive("/support") },
+            ].map((l) => (
+              <Link
+                key={l.to}
+                to={l.to}
+                aria-current={l.active ? "page" : undefined}
+                className={`rounded-lg border px-3 py-2 text-xs font-semibold ${
+                  l.active ? "border-[#76010d]/30 bg-[#fdf8f0] text-[#76010d]" : "border-slate-200 text-slate-700"
+                }`}
+              >
+                {l.label}
+              </Link>
+            ))}
+          </div>
+          {opsGroups.length > 0 && <div className="border-t border-slate-100 pt-3">{opsGroupList}</div>}
+        </div>
+      )}
     </header>
 
     <Modal open={installOpen} onClose={() => setInstallOpen(false)} title="Install CollegeBites Mobile App" maxWidth="max-w-md">
