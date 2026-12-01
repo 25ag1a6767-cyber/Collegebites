@@ -127,10 +127,10 @@ export function buildRazorpayOptions(opts: RazorpayModalOptions): Record<string,
       razorpay_payment_id: string;
       razorpay_signature: string;
     }) => {
+      const gTok = order.guest_access_token
+        ? `?guest_token=${encodeURIComponent(order.guest_access_token)}`
+        : "";
       try {
-        const gTok = order.guest_access_token
-          ? `?guest_token=${encodeURIComponent(order.guest_access_token)}`
-          : "";
         const verified = await api.post<Order>(`/payments/razorpay/verify${gTok}`, {
           order_id: order.id,
           razorpay_order_id: response.razorpay_order_id,
@@ -139,7 +139,21 @@ export function buildRazorpayOptions(opts: RazorpayModalOptions): Record<string,
           payment_method: "upi",
         });
         opts.onVerified(verified.data);
-      } catch (err) {
+      } catch (err: any) {
+        const st = Number(err?.response?.status || 0);
+        // If verification hits a transient gateway/capture race (409/502/503/504 or network drop), fall back to gateway sync
+        if (!err?.response || [409, 502, 503, 504].includes(st)) {
+          try {
+            await new Promise((r) => setTimeout(r, 900));
+            const synced = await api.post<Order>(`/payments/razorpay/sync/${order.id}${gTok}`, {});
+            if (synced.data?.payment_status === "CONFIRMED") {
+              opts.onVerified(synced.data);
+              return;
+            }
+          } catch {
+            // Fall through to report the original verification error
+          }
+        }
         opts.onError(err);
       }
     },

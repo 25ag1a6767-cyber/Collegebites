@@ -24,7 +24,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.api.router import api_router
 from app.core.cache import cache_manager
 from app.core.config import settings
-from app.core.database import SessionLocal, dispose_engine, get_pool_stats
+from app.core.database import SessionLocal, dispose_engine, engine, get_pool_stats
+from app.core.schema_sync import ensure_production_schema
 from app.core.logging import request_id_ctx, setup_logging
 from app.core.rate_limit import PureASGIRateLimitMiddleware, limiter
 from app.core.redis_client import get_redis
@@ -119,6 +120,11 @@ class RequestObservabilityMiddleware:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ws_manager.set_loop(asyncio.get_running_loop())
+    if not os.environ.get("PYTEST_CURRENT_TEST") and settings.ENVIRONMENT.lower() != "test":
+        try:
+            ensure_production_schema(engine)
+        except Exception as exc:
+            perf_logger.warning("Cold-start schema sync check failed: %s", exc)
     try:
         limiter_tok = anyio.to_thread.current_default_thread_limiter()
         limiter_tok.total_tokens = max(40, int(settings.ANYIO_THREADPOOL_TOKENS))

@@ -133,6 +133,7 @@ export function App() {
                   <Route path="/scan/:code" element={<ScanQRPage />} />
                   <Route path="/checkout" element={<CheckoutPage />} />
                   <Route path="/orders" element={<MyOrdersPage />} />
+                  <Route path="/my-orders" element={<MyOrdersPage />} />
                   <Route path="/orders/:orderNumber" element={<OrderTrackingPage />} />
                   <Route path="/profile" element={<ProfilePage />} />
                   <Route path="/support" element={<SupportPage />} />
