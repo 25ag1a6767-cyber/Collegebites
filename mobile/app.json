@@ -21,7 +21,7 @@
       "supportsTablet": true,
       "bundleIdentifier": "edu.collegebites.app",
       "associatedDomains": [
-        "applinks:collegebites-alpha.vercel.app"
+        "applinks:collegebites-smart-campus.vercel.app"
       ],
       "infoPlist": {
         "NSCameraUsageDescription": "Scan canteen table, counter, and order pickup QR codes."
@@ -44,7 +44,7 @@
           "data": [
             {
               "scheme": "https",
-              "host": "collegebites-alpha.vercel.app",
+              "host": "collegebites-smart-campus.vercel.app",
               "pathPrefix": "/scan"
             }
           ],
@@ -61,7 +61,7 @@
       "favicon": "./assets/favicon.png"
     },
     "extra": {
-      "apiUrl": "https://collegebites-alpha.vercel.app/api/v1"
+      "apiUrl": "https://collegebites-smart-campus.vercel.app/api/v1"
     },
     "plugins": [
       "expo-router",

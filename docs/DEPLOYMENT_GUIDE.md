@@ -13,9 +13,9 @@ CollegeBites runs as one shared system across:
 - `DATABASE_URL` / `DATABASE_URL_UNPOOLED` (PostgreSQL SSL connection string, e.g., Neon Postgres `-pooler` host)
 - `SECRET_KEY` (64+ random character JWT & OTP HMAC signing key)
 - `QR_SIGNING_SECRET` (64+ random character HMAC-SHA256 key for pickup QRs & guest access tokens)
-- `PUBLIC_BASE_URL=https://collegebites-alpha.vercel.app`
-- `PUBLIC_FRONTEND_URL=https://collegebites-alpha.vercel.app`
-- `CORS_ORIGINS=https://collegebites-alpha.vercel.app`
+- `PUBLIC_BASE_URL=https://collegebites-smart-campus.vercel.app`
+- `PUBLIC_FRONTEND_URL=https://collegebites-smart-campus.vercel.app`
+- `CORS_ORIGINS=https://collegebites-smart-campus.vercel.app`
 - `CRON_SECRET` (random 16+ char secret for scheduled maintenance `POST /api/v1/admin/maintenance/run`)
 
 ### Razorpay Payment Gateway (Sole Online Gateway)
@@ -28,7 +28,7 @@ Razorpay is the **only** supported online payment gateway (`503 Service Unavaila
 - **Optional Public Frontend Variable:**
   - `VITE_RAZORPAY_KEY_ID` (public Key ID only; backend also returns `razorpay_key_id` on Razorpay order payloads and `GET /api/v1/payments/razorpay/config`)
 - **Razorpay Dashboard Webhook Registration:**
-  - Endpoint: `POST https://collegebites-alpha.vercel.app/api/v1/payments/razorpay/webhook`
+  - Endpoint: `POST https://collegebites-smart-campus.vercel.app/api/v1/payments/razorpay/webhook`
   - Subscribed Events: `payment.captured`, `order.paid`, `payment.failed`
   - Secret: Must match `RAZORPAY_WEBHOOK_SECRET`
 
@@ -49,7 +49,7 @@ CollegeBites enforces **real OTP delivery only** (zero hardcoded/static OTPs, ze
 
 ### Redis & Mobile Build Configuration
 - **Redis**: Set `REDIS_URL` (or Vercel `KV_URL`/`UPSTASH_REDIS_URL`) for multi-instance cache/Celery coordination.
-- **Mobile (`mobile/`)**: Set `EXPO_PUBLIC_API_URL=https://collegebites-alpha.vercel.app/api/v1` before running `npx eas build --platform all`.
+- **Mobile (`mobile/`)**: Set `EXPO_PUBLIC_API_URL=https://collegebites-smart-campus.vercel.app/api/v1` before running `npx eas build --platform all`.
 
 ## 3. Safe Deployment Steps (Vercel + Neon Postgres)
 

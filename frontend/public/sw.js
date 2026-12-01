@@ -1,4 +1,4 @@
-const CACHE_NAME = "collegebites-shell-v6";
+const CACHE_NAME = "collegebites-shell-v7";
 const PRECACHE_URLS = [
   "/",
   "/index.html",
