@@ -28,10 +28,29 @@ def generate_token_and_qr_for_confirmed_order(db: Session, order: Order) -> tupl
     prefix = (canteen.token_prefix if canteen and canteen.token_prefix else "A").upper()
     service_day = today_college()
 
+    from sqlalchemy import func
+    from sqlalchemy.exc import IntegrityError
+
+    # Carry forward highest sequence used for this canteen+prefix across days so tokens
+    # do not reset to A001/A002 on every calendar rollover or collide with uncollected active tickets.
+    max_seq_ever = db.scalar(
+        select(func.coalesce(func.max(OrderTokenSequence.last_sequence), 0)).where(
+            OrderTokenSequence.canteen_id == order.canteen_id,
+            OrderTokenSequence.prefix == prefix,
+        )
+    ) or 0
+    max_tok_ever = db.scalar(
+        select(func.coalesce(func.max(PickupToken.sequence_number), 0)).where(
+            PickupToken.canteen_id == order.canteen_id,
+            PickupToken.token_code.like(f"{prefix}%"),
+        )
+    ) or 0
+    baseline_seq = max(int(max_seq_ever), int(max_tok_ever))
+
     if db.bind and db.bind.dialect.name == "postgresql":
         db.execute(
             pg_insert(OrderTokenSequence)
-            .values(canteen_id=order.canteen_id, service_date=service_day, prefix=prefix, last_sequence=0)
+            .values(canteen_id=order.canteen_id, service_date=service_day, prefix=prefix, last_sequence=baseline_seq)
             .on_conflict_do_nothing(constraint="uq_token_seq_canteen_date_prefix")
         )
 
@@ -51,7 +70,7 @@ def generate_token_and_qr_for_confirmed_order(db: Session, order: Order) -> tupl
                     canteen_id=order.canteen_id,
                     service_date=service_day,
                     prefix=prefix,
-                    last_sequence=0,
+                    last_sequence=baseline_seq,
                 )
                 db.add(seq_row)
                 db.flush()
@@ -68,11 +87,11 @@ def generate_token_and_qr_for_confirmed_order(db: Session, order: Order) -> tupl
             if not seq_row:
                 raise
 
+    if seq_row.last_sequence < baseline_seq:
+        seq_row.last_sequence = baseline_seq
+
     pickup_token = existing_token
     if not pickup_token:
-        from sqlalchemy import func
-        from sqlalchemy.exc import IntegrityError
-
         for attempt in range(6):
             seq_row.last_sequence += 1
             seq_num = seq_row.last_sequence
@@ -83,6 +102,14 @@ def generate_token_and_qr_for_confirmed_order(db: Session, order: Order) -> tupl
                     PickupToken.canteen_id == order.canteen_id,
                     PickupToken.service_date == service_day,
                     PickupToken.token_code == token_code,
+                )
+            ) or db.scalar(
+                select(PickupToken.id)
+                .join(Order, Order.id == PickupToken.order_id)
+                .where(
+                    PickupToken.canteen_id == order.canteen_id,
+                    PickupToken.token_code == token_code,
+                    Order.status.in_(("PLACED", "ACCEPTED", "PREPARING", "READY")),
                 )
             ):
                 seq_row.last_sequence += 1

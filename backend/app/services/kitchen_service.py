@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.cache import NS_QUEUE, cache_manager
+from app.core.time_utils import now_college
 from app.models.auth import StaffProfile, User
 from app.models.college import Kitchen, KitchenStation
 from app.models.engagement import Notification
@@ -25,19 +26,30 @@ from app.websockets import emit_order_event_sync, emit_user_notification_sync, w
 KITCHEN_ACTIVE_STATUSES = ("PLACED", "ACCEPTED", "PREPARING", "READY")
 
 
+def _current_service_window_start_utc() -> datetime:
+    """Start of the current college service day (minus 4h midnight buffer) in UTC."""
+    local_now = now_college()
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=4)
+    return day_start.astimezone(timezone.utc)
+
+
 def list_kitchen_orders(
     db: Session,
     canteen_id: UUID,
     status_filter: Optional[str] = None,
     kitchen_id: Optional[UUID] = None,
     station_id: Optional[UUID] = None,
+    include_stale: bool = False,
     limit: int = 80,
     offset: int = 0,
 ) -> list[OrderOut]:
     bounded_limit = max(1, min(int(limit or 80), 300))
     bounded_offset = max(0, int(offset or 0))
     cache_ns = f"{NS_QUEUE}:{canteen_id}"
-    cache_key = f"korders:{status_filter or 'active'}:{kitchen_id or 'all'}:{station_id or 'all'}:{bounded_offset}:{bounded_limit}"
+    cache_key = (
+        f"korders:{status_filter or 'active'}:{kitchen_id or 'all'}:"
+        f"{station_id or 'all'}:{int(bool(include_stale))}:{bounded_offset}:{bounded_limit}"
+    )
     hit, cached = cache_manager.get_json(cache_ns, cache_key, l1_ttl=1.5)
     if hit and isinstance(cached, list):
         return [OrderOut.model_validate(x) for x in cached]
@@ -48,6 +60,8 @@ def list_kitchen_orders(
         .where(Order.canteen_id == canteen_id)
         .order_by(Order.is_priority.desc(), Order.created_at.asc())
     )
+    if not include_stale:
+        stmt = stmt.where(Order.created_at >= _current_service_window_start_utc())
     if kitchen_id:
         stmt = stmt.where(Order.kitchen_id == kitchen_id)
     if station_id:
@@ -70,6 +84,7 @@ def list_grouped_kitchen_items(
     status_filter: Optional[str] = None,
     kitchen_id: Optional[UUID] = None,
     station_id: Optional[UUID] = None,
+    include_stale: bool = False,
 ) -> list[dict]:
     """Item-grouped KDS view aggregating live confirmed active orders by FoodItem (zero duplicate order tables)."""
     stmt = (
@@ -78,6 +93,8 @@ def list_grouped_kitchen_items(
         .where(Order.canteen_id == canteen_id)
         .order_by(Order.is_priority.desc(), Order.created_at.asc())
     )
+    if not include_stale:
+        stmt = stmt.where(Order.created_at >= _current_service_window_start_utc())
     if kitchen_id:
         stmt = stmt.where(Order.kitchen_id == kitchen_id)
     if status_filter:

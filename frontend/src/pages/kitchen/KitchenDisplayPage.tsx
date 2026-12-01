@@ -45,6 +45,7 @@ export const KitchenDisplayPage: React.FC = () => {
   const [stationId, setStationId] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [delayedOnly, setDelayedOnly] = useState(false);
+  const [includeStale, setIncludeStale] = useState(false);
   const [kdsView, setKdsView] = useState<"orders" | "grouped" | "production" | "printer_recovery">("orders");
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [delayModalOrder, setDelayModalOrder] = useState<Order | null>(null);
@@ -94,16 +95,21 @@ export const KitchenDisplayPage: React.FC = () => {
     enabled: Boolean(activeCanteenId && accessToken),
     ssePath: activeCanteenId ? `/realtime/staff/orders/stream?canteen_id=${activeCanteenId}` : null,
     wsPath: activeCanteenId ? `/ws/kitchen/${activeCanteenId}` : null,
-    queryKeys: [["kitchen-orders", activeCanteenId, kitchenId, stationId], ["kitchen-stations", activeCanteenId]],
+    queryKeys: [["kitchen-orders", activeCanteenId, kitchenId, stationId, includeStale], ["kitchen-stations", activeCanteenId]],
     onSnapshot: (snap) => {
       if (snap?.orders) {
-        const activeOnly = snap.orders.filter(
-          (o) =>
-            ["PLACED", "ACCEPTED", "PREPARING", "READY"].includes(o.status) &&
-            (!kitchenId || o.kitchen_id === kitchenId) &&
-            (!stationId || o.items.some((it) => it.station_id === stationId))
-        );
-        qc.setQueryData(["kitchen-orders", activeCanteenId, kitchenId, stationId], activeOnly);
+        const seenIds = new Set<string>();
+        const serviceWindowCutoffMs = Date.now() - 28 * 3600 * 1000;
+        const activeOnly = snap.orders.filter((o) => {
+          if (!o.id || seenIds.has(o.id)) return false;
+          seenIds.add(o.id);
+          if (!["PLACED", "ACCEPTED", "PREPARING", "READY"].includes(o.status)) return false;
+          if (!includeStale && new Date(o.created_at).getTime() < serviceWindowCutoffMs) return false;
+          if (kitchenId && o.kitchen_id !== kitchenId) return false;
+          if (stationId && !o.items.some((it) => it.station_id === stationId)) return false;
+          return true;
+        });
+        qc.setQueryData(["kitchen-orders", activeCanteenId, kitchenId, stationId, includeStale], activeOnly);
       } else {
         qc.invalidateQueries({ queryKey: ["kitchen-orders", activeCanteenId] });
       }
@@ -128,13 +134,14 @@ export const KitchenDisplayPage: React.FC = () => {
 
   const isOnline = useOfflineStore((s) => s.isOnline);
   const { data: orders = [], refetch } = useQuery<Order[]>({
-    queryKey: ["kitchen-orders", activeCanteenId, kitchenId, stationId],
+    queryKey: ["kitchen-orders", activeCanteenId, kitchenId, stationId, includeStale],
     enabled: Boolean(activeCanteenId),
     queryFn: () =>
-      fetchWithOfflineCache(`kds:${activeCanteenId}:${kitchenId}:${stationId}`, async () => {
+      fetchWithOfflineCache(`kds:${activeCanteenId}:${kitchenId}:${stationId}:${includeStale ? "stale" : "live"}`, async () => {
         const qs = new URLSearchParams();
         if (kitchenId) qs.set("kitchen_id", kitchenId);
         if (stationId) qs.set("station_id", stationId);
+        if (includeStale) qs.set("include_stale", "true");
         const q = qs.toString() ? `?${qs.toString()}` : "";
         const data = (await api.get(`/kitchen/canteens/${activeCanteenId}/orders${q}`)).data;
         return data;
@@ -144,9 +151,10 @@ export const KitchenDisplayPage: React.FC = () => {
   });
 
   const { data: groupedBoardItems = [], isLoading: groupedBoardLoading, refetch: refetchGroupedBoard } = useQuery<any[]>({
-    queryKey: ["kitchen-grouped-board", activeCanteenId],
+    queryKey: ["kitchen-grouped-board", activeCanteenId, includeStale],
     enabled: Boolean(activeCanteenId && kdsView === "grouped"),
-    queryFn: async () => (await api.get(`/kitchen/canteens/${activeCanteenId}/grouped-items`)).data,
+    queryFn: async () =>
+      (await api.get(`/kitchen/canteens/${activeCanteenId}/grouped-items${includeStale ? "?include_stale=true" : ""}`)).data,
     refetchInterval: kdsSyncStatus === "live" ? 20000 : 8000,
     refetchIntervalInBackground: false,
   });
@@ -249,7 +257,13 @@ export const KitchenDisplayPage: React.FC = () => {
 
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const seen = new Set<string>();
     return [...orders]
+      .filter((o) => {
+        if (!o.id || seen.has(o.id)) return false;
+        seen.add(o.id);
+        return true;
+      })
       .sort((a, b) => Number(Boolean(b.is_priority)) - Number(Boolean(a.is_priority)))
       .filter((o) => {
         if (delayedOnly) {
@@ -314,6 +328,14 @@ export const KitchenDisplayPage: React.FC = () => {
             onClick={() => setDelayedOnly((v) => !v)}
           >
             Delayed/SLA ({delayedCount + overdueCount})
+          </Button>
+          <Button
+            size="sm"
+            variant={includeStale ? "secondary" : "outline"}
+            onClick={() => setIncludeStale((v) => !v)}
+            title="Show uncollected active tickets from previous days"
+          >
+            {includeStale ? "Showing Prior-Day" : "Prior-Day Tickets"}
           </Button>
           <Select
             value={activeCanteenId}

@@ -153,10 +153,22 @@ def verify_pickup(db: Session, payload: PickupVerifyRequest, staff_user_id: UUID
     elif payload.pickup_token:
         method = "manual_token"
         presented = payload.pickup_token.strip().upper()
-        stmt = select(PickupToken).where(PickupToken.token_code == presented, PickupToken.service_date == today_college())
+        active_stmt = (
+            select(PickupToken)
+            .join(Order, Order.id == PickupToken.order_id)
+            .where(
+                PickupToken.token_code == presented,
+                Order.status.in_(("PLACED", "ACCEPTED", "PREPARING", "READY")),
+            )
+        )
         if payload.canteen_id:
-            stmt = stmt.where(PickupToken.canteen_id == payload.canteen_id)
-        token_row = db.scalar(stmt.order_by(PickupToken.created_at.desc()))
+            active_stmt = active_stmt.where(PickupToken.canteen_id == payload.canteen_id)
+        token_row = db.scalar(active_stmt.order_by(PickupToken.created_at.desc()))
+        if not token_row:
+            stmt = select(PickupToken).where(PickupToken.token_code == presented, PickupToken.service_date == today_college())
+            if payload.canteen_id:
+                stmt = stmt.where(PickupToken.canteen_id == payload.canteen_id)
+            token_row = db.scalar(stmt.order_by(PickupToken.created_at.desc()))
         if token_row:
             order = db.scalar(
                 select(Order)

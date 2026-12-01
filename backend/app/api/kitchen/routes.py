@@ -41,6 +41,7 @@ def get_kitchen_orders(
     status: Optional[str] = Query(default=None),
     kitchen_id: Optional[UUID] = Query(default=None),
     station_id: Optional[UUID] = Query(default=None),
+    include_stale: bool = Query(default=False),
     limit: int = Query(default=80, ge=1, le=300),
     offset: int = Query(default=0, ge=0),
     principal: AuthenticatedPrincipal = Depends(require_roles(*KITCHEN_ROLES)),
@@ -53,6 +54,7 @@ def get_kitchen_orders(
         status_filter=status,
         kitchen_id=kitchen_id,
         station_id=station_id,
+        include_stale=include_stale,
         limit=limit,
         offset=offset,
     )
@@ -64,6 +66,7 @@ def get_grouped_kitchen_items(
     status: Optional[str] = Query(default=None),
     kitchen_id: Optional[UUID] = Query(default=None),
     station_id: Optional[UUID] = Query(default=None),
+    include_stale: bool = Query(default=False),
     principal: AuthenticatedPrincipal = Depends(require_roles(*KITCHEN_ROLES)),
     db: Session = Depends(get_db),
 ):
@@ -74,6 +77,7 @@ def get_grouped_kitchen_items(
         status_filter=status,
         kitchen_id=kitchen_id,
         station_id=station_id,
+        include_stale=include_stale,
     )
 
 
