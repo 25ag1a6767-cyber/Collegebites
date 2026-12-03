@@ -304,9 +304,26 @@ def login_user(db: Session, data: LoginRequest, ip_address: Optional[str] = None
 
     roles, _, _ = load_user_roles_and_permissions(db, user.id)
     if ROLE_COLLEGE_OWNER in roles:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="College Owner accounts must sign in using the College Owner Login option.",
+        if roles != {ROLE_COLLEGE_OWNER}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="College Owner accounts cannot hold operational roles.",
+            )
+        record_audit_log(
+            db,
+            action="owner.login",
+            entity_type="user",
+            entity_id=str(user.id),
+            actor_user_id=user.id,
+            actor_role=ROLE_COLLEGE_OWNER,
+            ip_address=ip_address,
+        )
+        return _issue_session_tokens(
+            db,
+            user,
+            device_info=data.device_info,
+            ip_address=ip_address,
+            token_scope=OWNER_TOKEN_SCOPE,
         )
 
     record_audit_log(

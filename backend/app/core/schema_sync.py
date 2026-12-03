@@ -337,23 +337,121 @@ def _apply_idempotent_ddl(target_engine: Engine) -> None:
                 )
 
 
+def ensure_default_college_owner_if_missing(target_engine: Engine) -> bool:
+    """
+    Idempotently create the initial College Owner account (`owner@collegebites.edu`)
+    on deployments that already have the standard seeded campus admin account
+    (`admin@collegebites.edu`) and zero existing COLLEGE_OWNER users.
+    Never overwrites passwords or re-creates once any COLLEGE_OWNER account exists.
+    """
+    from datetime import datetime, timezone
+    import uuid
+    from app.core.security import hash_password
+
+    insp = inspect(target_engine)
+    if not (insp.has_table("users") and insp.has_table("roles") and insp.has_table("user_roles")):
+        return False
+
+    dialect = target_engine.dialect.name
+    is_sqlite = dialect == "sqlite"
+
+    def _new_id():
+        u = uuid.uuid4()
+        return u.hex if is_sqlite else u
+
+    with target_engine.begin() as conn:
+        if dialect == "postgresql":
+            conn.execute(text("SELECT pg_advisory_xact_lock(78451240)"))
+
+        role_id = conn.execute(text("SELECT id FROM roles WHERE name = 'COLLEGE_OWNER'")).scalar()
+        if not role_id:
+            return False
+
+        existing_owner_cnt = conn.execute(
+            text("SELECT COUNT(*) FROM user_roles WHERE role_id = :rid"),
+            {"rid": role_id},
+        ).scalar() or 0
+        if int(existing_owner_cnt) > 0:
+            return False
+
+        # Only provision alongside standard campus seeded accounts
+        has_campus_admin = conn.execute(
+            text("SELECT 1 FROM users WHERE email IN ('admin@collegebites.edu', 'superadmin@collegebites.edu') LIMIT 1")
+        ).scalar()
+        if not has_campus_admin:
+            return False
+
+        existing_email = conn.execute(
+            text("SELECT id FROM users WHERE email = 'owner@collegebites.edu' LIMIT 1")
+        ).scalar()
+        now = datetime.now(timezone.utc)
+        if existing_email:
+            owner_user_id = existing_email
+        else:
+            owner_user_id = _new_id()
+            phone_taken = conn.execute(
+                text("SELECT 1 FROM users WHERE phone = '+919000000009' LIMIT 1")
+            ).scalar()
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO users (
+                        id, email, phone, full_name, password_hash, user_kind,
+                        is_active, is_verified, failed_login_attempts, created_at, updated_at
+                    )
+                    VALUES (
+                        :id, 'owner@collegebites.edu', :phone, 'College Owner', :pw_hash, 'owner',
+                        :is_true, :is_true, 0, :now, :now
+                    )
+                    """
+                ),
+                {
+                    "id": owner_user_id,
+                    "phone": None if phone_taken else "+919000000009",
+                    "pw_hash": hash_password("Owner@12345"),
+                    "is_true": 1 if is_sqlite else True,
+                    "now": now,
+                },
+            )
+
+        conn.execute(
+            text(
+                """
+                INSERT INTO user_roles (id, user_id, role_id, canteen_id, created_at, updated_at)
+                VALUES (:id, :uid, :rid, NULL, :now, :now)
+                """
+            ),
+            {"id": _new_id(), "uid": owner_user_id, "rid": role_id, "now": now},
+        )
+        logger.info("Provisioned initial COLLEGE_OWNER account (owner@collegebites.edu).")
+        return True
+
+
 def ensure_production_schema(target_engine: Engine) -> bool:
     """
     Verify and synchronize missing migration tables/columns once per process.
     Returns True if schema updates were applied, False if already up to date.
     """
     insp = inspect(target_engine)
-    if not _schema_needs_sync(insp):
-        return False
+    updated = False
+    if _schema_needs_sync(insp):
+        has_alembic = insp.has_table("alembic_version")
+        if has_alembic and not os.environ.get("PYTEST_CURRENT_TEST"):
+            _try_alembic_upgrade(target_engine)
+            insp_after = inspect(target_engine)
+            if not _schema_needs_sync(insp_after):
+                logger.info("Database schema synchronized via Alembic upgrade head.")
+                updated = True
 
-    has_alembic = insp.has_table("alembic_version")
-    if has_alembic and not os.environ.get("PYTEST_CURRENT_TEST"):
-        _try_alembic_upgrade(target_engine)
-        insp_after = inspect(target_engine)
-        if not _schema_needs_sync(insp_after):
-            logger.info("Database schema synchronized via Alembic upgrade head.")
-            return True
+        if not updated:
+            _apply_idempotent_ddl(target_engine)
+            logger.info("Database schema synchronized via idempotent DDL guard.")
+            updated = True
 
-    _apply_idempotent_ddl(target_engine)
-    logger.info("Database schema synchronized via idempotent DDL guard.")
-    return True
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            ensure_default_college_owner_if_missing(target_engine)
+        except Exception as exc:
+            logger.warning("Initial College Owner check skipped: %s", exc)
+
+    return updated

@@ -16,6 +16,7 @@ const DEMO_USERS = import.meta.env.DEV
       { label: "Inventory Manager", id: "inventory@collegebites.edu", pw: "Staff@12345", dest: "/inventory" },
       { label: "Canteen Manager", id: "manager@collegebites.edu", pw: "Staff@12345", dest: "/command-center" },
       { label: "College Admin", id: "admin@collegebites.edu", pw: "Admin@12345", dest: "/command-center" },
+      { label: "College Owner", id: "owner@collegebites.edu", pw: "Owner@12345", dest: "/owner" },
     ]
   : [];
 
@@ -119,7 +120,7 @@ export const AuthPage: React.FC<{ initialMode?: "login" | "register" | "reset" }
               <h1 className="text-xl font-extrabold text-slate-900">
                 {mode === "login" ? "Sign in to CollegeBites" : "Create Universal Account"}
               </h1>
-              <p className="text-xs text-slate-500">Secure password authentication for students, faculty & staff</p>
+              <p className="text-xs text-slate-500">Secure password authentication for students, staff, admins &amp; college owner</p>
             </div>
           </div>
 

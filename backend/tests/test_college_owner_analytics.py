@@ -85,12 +85,17 @@ def test_college_owner_provisioning_auth_isolation_and_rbac(client):
     assert owners_list.status_code == 200
     assert any(o["email"] == "chairman@aceec.ac.in" for o in owners_list.json())
 
-    # 3. Standard /auth/login rejects COLLEGE_OWNER; /api/owner/auth/login rejects non-owners (even super_admin!)
+    # 3. Unified /auth/login ALSO works for COLLEGE_OWNER (issuing strictly isolated owner_analytics scope),
+    # while /api/owner/auth/login strictly rejects all non-owners (even super_admin!)
     owner_on_std = client.post(
         "/api/v1/auth/login",
         json={"identifier": "chairman@aceec.ac.in", "password": "OwnerSecure@2026"},
     )
-    assert owner_on_std.status_code == 403
+    assert owner_on_std.status_code == 200, owner_on_std.text
+    std_owner_headers = {"Authorization": f"Bearer {owner_on_std.json()['access_token']}"}
+    assert client.get("/api/owner/analytics/overview", headers=std_owner_headers).status_code == 200
+    assert client.get("/api/v1/admin/users", headers=std_owner_headers).status_code == 403
+    assert client.get("/api/v1/kitchen/orders", headers=std_owner_headers).status_code == 403
 
     for email, pw in (
         ("student@collegebites.edu", "Student@12345"),
