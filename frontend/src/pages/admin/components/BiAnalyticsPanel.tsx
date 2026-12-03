@@ -328,20 +328,45 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
     }));
 
     // Theme-aware surface & chart tokens
-    const shellCls = isDark
-      ? "rounded-3xl bg-slate-950 text-slate-100 p-4 sm:p-5 border border-slate-800 space-y-5"
-      : "space-y-5";
-    const cardCls = isDark
-      ? "bg-slate-900 border-slate-800 text-slate-100"
-      : "bg-white border-slate-200 text-slate-900";
-    const mutedText = isDark ? "text-slate-400" : "text-slate-500";
-    const headingText = isDark ? "text-white" : "text-slate-900";
-    const subtleBox = isDark ? "bg-slate-800/70 border-slate-700" : "bg-slate-50 border-slate-200";
-    const gridStroke = isDark ? "#334155" : "#e2e8f0";
-    const axisTick = { fontSize: 10, fill: isDark ? "#94a3b8" : "#64748b" };
-    const tooltipStyle = isDark
-      ? { backgroundColor: "#0f172a", borderColor: "#334155", color: "#f8fafc", borderRadius: 10, fontSize: 12 }
-      : { backgroundColor: "#ffffff", borderColor: "#e2e8f0", color: "#0f172a", borderRadius: 10, fontSize: 12 };
+  const shellCls = isDark
+    ? "rounded-3xl bg-slate-950 text-slate-100 p-4 sm:p-5 border border-slate-800 space-y-5"
+    : "rounded-3xl bg-slate-50/70 text-slate-900 p-3 sm:p-5 border border-slate-200/70 space-y-5";
+
+  const cardCls = isDark
+    ? "rounded-2xl bg-slate-900 border border-slate-700/80 text-slate-100 shadow-sm transition-shadow duration-200 hover:shadow-lg"
+    : "rounded-2xl bg-white border border-slate-200 text-slate-900 shadow-sm transition-shadow duration-200 hover:shadow-lg";
+
+  const mutedText = isDark ? "text-slate-400" : "text-slate-500";
+  const headingText = isDark ? "text-white" : "text-slate-900";
+
+  const subtleBox = isDark
+    ? "bg-slate-800/70 border border-slate-700 rounded-xl"
+    : "bg-white border border-slate-200 rounded-xl";
+
+  const gridStroke = isDark ? "#334155" : "#e2e8f0";
+
+  const axisTick = {
+    fontSize: 11,
+    fill: isDark ? "#94a3b8" : "#64748b",
+  };
+
+  const tooltipStyle = isDark
+    ? {
+        backgroundColor: "#0f172a",
+        borderColor: "#334155",
+        color: "#f8fafc",
+        borderRadius: 12,
+        fontSize: 12,
+        boxShadow: "0 8px 24px rgba(0,0,0,0.25)",
+      }
+    : {
+        backgroundColor: "#ffffff",
+        borderColor: "#e2e8f0",
+        color: "#0f172a",
+        borderRadius: 12,
+        fontSize: 12,
+        boxShadow: "0 8px 24px rgba(15,23,42,0.08)",
+      };
 
     const activeDrilldownCount =
       Number(Boolean(drilldown.status)) +
@@ -357,15 +382,12 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
       : "Live";
 
     const sectionNav = [
-      { id: "sec-overview", label: "1. Overview" },
-      { id: "sec-revenue", label: "2. Revenue & AOV" },
-      { id: "sec-orders", label: "3. Orders & Peak Hours" },
-      { id: "sec-products", label: "4. Food & Menu" },
-      { id: "sec-customers", label: "5. Customers" },
-      { id: "sec-ops", label: "6. Operations & Waste" },
-      { id: "sec-insights", label: "7. Business Insights" },
-      { id: "sec-drilldown", label: "8. Drill-Down" },
-    ];
+  { id: "sec-overview", label: "1. Overview" },
+  { id: "sec-revenue", label: "2. Revenue & Orders" },
+  { id: "sec-ops", label: "3. Operations & Inventory" },
+  { id: "sec-products", label: "4. Item Performance" },
+  { id: "sec-insights", label: "5. Business Insights" },
+];
 
     return (
       <div className={shellCls}>
@@ -575,11 +597,13 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
               <a
                 key={s.id}
                 href={`#${s.id}`}
-                className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
-                  isDark
-                    ? "bg-slate-800 text-slate-200 hover:bg-slate-700"
-                    : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                }`}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-semibold
+  transition-all duration-200 hover:shadow-sm focus-visible:outline-none
+  focus-visible:ring-2 focus-visible:ring-[#76010d] ${
+    isDark
+      ? "bg-slate-800/80 border-slate-700 text-slate-200 hover:bg-slate-700"
+      : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300"
+  }`}
               >
                 {s.label}
               </a>
@@ -626,36 +650,37 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
             const topCatProfit = report.sales?.most_profitable_category;
             const topCatRev = report.sales?.best_category_by_revenue;
             return (
-              <div className="grid gap-3 grid-cols-2 sm:grid-cols-3 lg:grid-cols-5">
+              <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <Card
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-[#76010d]/40 transition ${cardCls}`}
                   onClick={() => applyOrderDrilldown({ label: "Paid Revenue Orders" }, "orders")}
                 >
-                  <div className={`text-[10px] font-bold uppercase tracking-wide ${mutedText}`}>Total Revenue</div>
+                  <div className={`text-xs font-bold uppercase tracking-wide ${mutedText}`}>Total Revenue</div>
                   <div className="text-xl font-black text-[#76010d] mt-1">
                     ₹{report.financial_analytics?.verified_net_revenue ?? report.sales?.net_sales ?? "0.00"}
                   </div>
                   <div className="mt-1">{renderDelta(pc?.revenue_change_percent, pc ? `₹${pc.previous_net_revenue}` : undefined)}</div>
                   <div className={`text-[10px] mt-1 ${mutedText}`}>Verified paid earnings in range</div>
                 </Card>
-
+                {false && (
                 <Card
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-[#76010d]/40 transition ${cardCls}`}
                   onClick={() => applyOrderDrilldown({ label: "Paid Orders" }, "orders")}
                 >
-                  <div className={`text-[10px] font-bold uppercase tracking-wide ${mutedText}`}>Today's Revenue</div>
+                  <div className={`text-xs font-bold uppercase tracking-wide ${mutedText}`}>Today's Revenue</div>
                   <div className="text-xl font-black text-[#76010d] mt-1">₹{report.today_summary?.revenue_today ?? "0.00"}</div>
                   <div className="mt-1">
                     <Badge tone="slate">{report.today_summary?.total_orders_today ?? 0} orders today</Badge>
                   </div>
                   <div className={`text-[10px] mt-1 ${mutedText}`}>Cash collected since midnight IST</div>
                 </Card>
-
+                )
+              }
                 <Card
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-[#76010d]/40 transition ${cardCls}`}
                   onClick={() => applyOrderDrilldown({ label: "Range Orders" }, "orders")}
                 >
-                  <div className={`text-[10px] font-bold uppercase tracking-wide ${mutedText}`}>Total Orders</div>
+                  <div className={`text-xs font-bold uppercase tracking-wide ${mutedText}`}>Total Orders</div>
                   <div className={`text-xl font-black mt-1 ${headingText}`}>{report.sales?.total_orders ?? 0}</div>
                   <div className="mt-1">{renderDelta(pc?.orders_change_percent, pc ? `${pc.previous_orders}` : undefined)}</div>
                   <div className={`text-[10px] mt-1 ${mutedText}`}>
@@ -667,7 +692,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition ${cardCls}`}
                   onClick={() => applyOrderDrilldown({ status: "COMPLETED", label: "Completed Orders" }, "orders")}
                 >
-                  <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-600">Completed Orders</div>
+                  <div className="text-xs font-bold uppercase tracking-wide text-emerald-600">Completed Orders</div>
                   <div className="text-xl font-black text-emerald-600 mt-1">{report.operations?.completed_orders ?? 0}</div>
                   <div className="mt-1">
                     {renderDelta(pc?.completed_change_percent, pc ? `${pc.previous_completed_orders}` : undefined)}
@@ -681,7 +706,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-amber-400 transition ${cardCls}`}
                   onClick={() => applyOrderDrilldown({ status: "PLACED", label: "Active Placed Orders" }, "orders")}
                 >
-                  <div className="text-[10px] font-bold uppercase tracking-wide text-amber-600">Pending Orders</div>
+                  <div className="text-xs font-bold uppercase tracking-wide text-amber-600">Pending Orders</div>
                   <div className="text-xl font-black text-amber-600 mt-1">{report.operations?.pending_orders ?? 0}</div>
                   <div className="mt-1">
                     {renderDelta(pc?.pending_change_percent, pc ? `${pc.previous_pending_orders}` : undefined)}
@@ -695,7 +720,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-red-400 transition ${cardCls}`}
                   onClick={() => applyOrderDrilldown({ status: "CANCELLED", label: "Cancelled & Rejected" }, "orders")}
                 >
-                  <div className="text-[10px] font-bold uppercase tracking-wide text-red-600">Cancelled Orders</div>
+                  <div className="text-xs font-bold uppercase tracking-wide text-red-600">Cancelled Orders</div>
                   <div className="text-xl font-black text-red-600 mt-1">{report.operations?.cancelled_orders ?? 0}</div>
                   <div className="mt-1 flex items-center gap-1 text-[10px]">
                     <Badge tone={(report.operations?.cancellation_rate_percent ?? 0) >= 10 ? "red" : "slate"}>
@@ -712,14 +737,14 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                 </Card>
 
                 <Card className={`p-3.5 ${cardCls}`}>
-                  <div className={`text-[10px] font-bold uppercase tracking-wide ${mutedText}`}>Average Order Value</div>
+                  <div className={`text-xs font-bold uppercase tracking-wide ${mutedText}`}>Average Order Value</div>
                   <div className={`text-xl font-black mt-1 ${headingText}`}>₹{report.sales?.average_order_value ?? "0.00"}</div>
                   <div className="mt-1">{renderDelta(pc?.aov_change_percent, pc ? `₹${pc.previous_aov}` : undefined)}</div>
                   <div className={`text-[10px] mt-1 ${mutedText}`}>Typical spend per paid order</div>
                 </Card>
 
-                <Card className={`p-3.5 ${cardCls}`}>
-                  <div className={`text-[10px] font-bold uppercase tracking-wide ${mutedText}`}>Active Customers</div>
+                {false && (<Card className={`p-3.5 ${cardCls}`}>
+                  <div className={`text-xs font-bold uppercase tracking-wide ${mutedText}`}>Active Customers</div>
                   <div className={`text-xl font-black mt-1 ${headingText}`}>{report.customers?.active_ordering_customers ?? 0}</div>
                   <div className="mt-1">
                     {renderDelta(pc?.active_customers_change_percent, pc ? `${pc.previous_active_customers}` : undefined)}
@@ -728,6 +753,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                     {report.customers?.repeat_order_rate_percent ?? 0}% bought 2+ times
                   </div>
                 </Card>
+                )}
 
                 <Card
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition ${cardCls}`}
@@ -736,7 +762,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                     applyOrderDrilldown({ food_item_id: highestSelling.food_item_id, label: highestSelling.item_name }, "orders")
                   }
                 >
-                  <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">Best-Selling Item</div>
+                  <div className="text-xs font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">Best-Selling Item</div>
                   <div className={`text-sm font-black mt-1 truncate ${headingText}`} title={highestSelling?.item_name || ""}>
                     {highestSelling ? highestSelling.item_name : "No sales yet"}
                   </div>
@@ -751,7 +777,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                 </Card>
 
                 <Card className={`p-3.5 ${cardCls}`}>
-                  <div className={`text-[10px] font-bold uppercase tracking-wide ${mutedText}`}>
+                  <div className={`text-xs font-bold uppercase tracking-wide ${mutedText}`}>
                     {topCatProfit ? "Most Profitable Category" : "Top Food Category"}
                   </div>
                   <div className={`text-sm font-black mt-1 truncate ${headingText}`}>
@@ -1121,7 +1147,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                       isAnimationActive={false}
                       type="monotone"
                       dataKey="orders"
-                      name="Paid Orders"
+                      name="Total Orders"
                       stroke="#76010d"
                       fill="#76010d"
                       fillOpacity={0.18}
