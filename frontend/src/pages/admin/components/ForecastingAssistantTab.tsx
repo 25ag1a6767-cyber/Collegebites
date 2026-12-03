@@ -508,7 +508,34 @@ export const ForecastingAssistantTab: React.FC<Props> = ({
                         )}
                       </div>
                     )}
-                    <div className="whitespace-pre-line font-medium">{m.content || m.answer}</div>
+                    <div className="mt-3 space-y-3 text-sm leading-7 text-slate-700 whitespace-pre-wrap break-words">
+  {String(m.content || m.answer || "")
+    .split("\n")
+    .map((line, index) => {
+      const text = line.trim();
+
+      if (!text) return null;
+
+      if (/^#{1,3}\s/.test(text)) {
+        return (
+          <h4 key={index} className="font-semibold text-slate-900">
+            {text.replace(/^#{1,3}\s*/, "")}
+          </h4>
+        );
+      }
+
+      if (/^[-•*]\s/.test(text)) {
+        return (
+          <p key={index} className="pl-3">
+            <span className="mr-2 text-blue-600">•</span>
+            {text.replace(/^[-•*]\s*/, "")}
+          </p>
+        );
+      }
+
+      return <p key={index}>{text}</p>;
+    })}
+</div>
                     {m.role === "assistant" && m.limitations && (
                       <div className="text-[10px] text-slate-500 border-t border-slate-100 pt-1">
                         Note: {m.limitations}

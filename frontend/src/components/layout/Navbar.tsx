@@ -417,7 +417,7 @@ const NavbarContent: React.FC = () => {
                   )}
                 </Button>
                 {notifOpen && (
-                  <div className="absolute right-0 mt-2 w-80 rounded-2xl border border-slate-200 bg-white p-3 shadow-xl z-50">
+                  <div className="absolute right-0 mt-2 w-[min(24rem,calc(100vw-1.5rem))] rounded-2xl border border-slate-200 bg-white p-3 shadow-xl z-50">
                     <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2">
                       <span className="text-xs font-extrabold text-slate-900">Notifications ({unreadCount} unread)</span>
                       <div className="flex items-center gap-2">
@@ -466,7 +466,7 @@ const NavbarContent: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                    <div className="space-y-1.5 max-h-72 overflow-y-auto text-xs">
+                    <div className="space-y-2 max-h-80 overflow-y-auto pr-1 text-sm">
                       {notifications.length === 0 ? (
                         <div className="py-4 text-center text-slate-400 flex flex-col items-center gap-2">
                           <BrandLogo size="sm" />
@@ -499,7 +499,7 @@ const NavbarContent: React.FC = () => {
                                   navigate(navTarget);
                                 }
                               }}
-                              className={`rounded-xl border p-2 ${navTarget ? "cursor-pointer hover:border-[#76010d]/40" : ""} ${
+                              className={`rounded-xl border p-3 ${navTarget ? "cursor-pointer hover:border-[#76010d]/40" : ""} ${
                                 n.is_read ? "border-slate-100 bg-white" : "border-[#76010d]/25 bg-[#fdf8f0]"
                               }`}
                             >
