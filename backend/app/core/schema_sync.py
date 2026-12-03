@@ -76,6 +76,22 @@ def _schema_needs_sync(insp) -> bool:
             return True
         if any(c["name"] == "counter_id" and c.get("nullable") is False for c in order_col_info):
             return True
+        if "payment_status" in order_cols and "confirmed_at" in order_cols:
+            order_idx = {i["name"] for i in insp.get_indexes("orders")}
+            if "ix_orders_payment_confirmed_at" not in order_idx:
+                return True
+    if insp.has_table("payments"):
+        pay_cols = {c["name"] for c in insp.get_columns("payments")}
+        if "status" in pay_cols and "confirmed_at" in pay_cols:
+            pay_idx = {i["name"] for i in insp.get_indexes("payments")}
+            if "ix_payments_status_confirmed_at" not in pay_idx:
+                return True
+    if insp.has_table("order_items"):
+        oi_cols = {c["name"] for c in insp.get_columns("order_items")}
+        if "order_id" in oi_cols and "food_item_id" in oi_cols:
+            oi_idx = {i["name"] for i in insp.get_indexes("order_items")}
+            if "ix_order_items_order_food" not in oi_idx:
+                return True
     if insp.has_table("order_qr_codes"):
         qr_cols = {c["name"] for c in insp.get_columns("order_qr_codes")}
         if any(col not in qr_cols for col in _REQUIRED_QR_COLS):
@@ -256,6 +272,69 @@ def _apply_idempotent_ddl(target_engine: Engine) -> None:
                     "CREATE UNIQUE INDEX IF NOT EXISTS ix_order_qr_codes_kitchen_qr_token_hash ON order_qr_codes (kitchen_qr_token_hash)",
                 ],
             )
+
+        # 5. Sync College Owner role, permission & analytics indexes (migration 3b4c5d6e7f8a)
+        if insp.has_table("orders"):
+            ord_cols_now = {c["name"] for c in insp.get_columns("orders")}
+            if "payment_status" in ord_cols_now and "confirmed_at" in ord_cols_now:
+                _ensure_indexes(conn, ["CREATE INDEX IF NOT EXISTS ix_orders_payment_confirmed_at ON orders (payment_status, confirmed_at)"])
+        if insp.has_table("payments"):
+            pay_cols_now = {c["name"] for c in insp.get_columns("payments")}
+            if "status" in pay_cols_now and "confirmed_at" in pay_cols_now:
+                _ensure_indexes(conn, ["CREATE INDEX IF NOT EXISTS ix_payments_status_confirmed_at ON payments (status, confirmed_at)"])
+        if insp.has_table("order_items"):
+            oi_cols_now = {c["name"] for c in insp.get_columns("order_items")}
+            if "order_id" in oi_cols_now and "food_item_id" in oi_cols_now:
+                _ensure_indexes(conn, ["CREATE INDEX IF NOT EXISTS ix_order_items_order_food ON order_items (order_id, food_item_id)"])
+        if insp.has_table("roles") and insp.has_table("permissions") and insp.has_table("role_permissions"):
+            from datetime import datetime, timezone
+            import uuid
+
+            now = datetime.now(timezone.utc)
+            is_sqlite = dialect == "sqlite"
+
+            def _new_id():
+                u = uuid.uuid4()
+                return u.hex if is_sqlite else u
+
+            role_id = conn.execute(text("SELECT id FROM roles WHERE name = 'COLLEGE_OWNER'")).scalar()
+            if not role_id:
+                role_id = _new_id()
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO roles (id, name, display_name, description, is_system, created_at, updated_at)
+                        VALUES (:id, 'COLLEGE_OWNER', 'College Owner', 'Read-only executive cafeteria analytics role', :is_sys, :now, :now)
+                        """
+                    ),
+                    {"id": role_id, "is_sys": 1 if is_sqlite else True, "now": now},
+                )
+            perm_id = conn.execute(text("SELECT id FROM permissions WHERE code = 'owner_analytics:view'")).scalar()
+            if not perm_id:
+                perm_id = _new_id()
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO permissions (id, code, resource, action, description, created_at, updated_at)
+                        VALUES (:id, 'owner_analytics:view', 'owner_analytics', 'view', 'Read-only College Owner analytics access', :now, :now)
+                        """
+                    ),
+                    {"id": perm_id, "now": now},
+                )
+            link_exists = conn.execute(
+                text("SELECT 1 FROM role_permissions WHERE role_id = :rid AND permission_id = :pid"),
+                {"rid": role_id, "pid": perm_id},
+            ).scalar()
+            if not link_exists:
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO role_permissions (id, role_id, permission_id, created_at, updated_at)
+                        VALUES (:id, :rid, :pid, :now, :now)
+                        """
+                    ),
+                    {"id": _new_id(), "rid": role_id, "pid": perm_id, "now": now},
+                )
 
 
 def ensure_production_schema(target_engine: Engine) -> bool:

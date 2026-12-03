@@ -20,6 +20,7 @@ const HIDDEN_PREFIXES = [
   "/notifications",
   "/login",
   "/register",
+  "/owner",
 ];
 
 export const MobileAppNav: React.FC = () => {

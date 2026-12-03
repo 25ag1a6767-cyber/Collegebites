@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ClipboardList, Flame, PackageCheck, Play, Search, ShieldCheck } from "lucide-react";
+import { Building2, Check, ClipboardList, Flame, PackageCheck, Play, Search, ShieldCheck, UserPlus } from "lucide-react";
 import { api, getApiError } from "../../../api/client";
 import { useDebouncedValue } from "../../../hooks/useDebouncedValue";
 import { useAppStore } from "../../../store/useAppStore";
@@ -36,6 +36,11 @@ export const OrdersUsersTab: React.FC<OrdersUsersTabProps> = ({
   const [cancelOrderTarget, setCancelOrderTarget] = useState<any | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [ownerName, setOwnerName] = useState("");
+  const [ownerEmail, setOwnerEmail] = useState("");
+  const [ownerPhone, setOwnerPhone] = useState("");
+  const [ownerPassword, setOwnerPassword] = useState("");
+  const [creatingOwner, setCreatingOwner] = useState(false);
 
   const isCollegeAdmin = Boolean(user?.roles?.some((r) => r === "super_admin" || r === "college_admin"));
 
@@ -94,6 +99,12 @@ export const OrdersUsersTab: React.FC<OrdersUsersTabProps> = ({
       const qs = userKindFilter ? `?user_kind=${encodeURIComponent(userKindFilter)}` : "";
       return (await api.get(`/admin/users${qs}`)).data;
     },
+  });
+
+  const { data: collegeOwners = [], refetch: refetchOwners } = useQuery<any[]>({
+    queryKey: ["admin-college-owners"],
+    enabled: Boolean(isCollegeAdmin),
+    queryFn: async () => (await api.get("/admin/owners")).data,
   });
 
   return (
@@ -212,6 +223,125 @@ export const OrdersUsersTab: React.FC<OrdersUsersTabProps> = ({
         </div>
       </Card>
 
+      {isCollegeAdmin && (
+        <Card className="p-5 space-y-4 border-[#76010d]/20 bg-[#fdf8f0]/40">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-bold text-slate-900 flex items-center gap-2">
+                <Building2 className="h-4 w-4 text-[#76010d]" /> College Owner Accounts ({collegeOwners.length})
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Dedicated read-only executive analytics login (<span className="font-mono">/owner/login</span>). Public signup is disabled.
+              </p>
+            </div>
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setCreatingOwner(true);
+              try {
+                await api.post("/admin/owners", {
+                  full_name: ownerName.trim(),
+                  email: ownerEmail.trim(),
+                  phone: ownerPhone.trim() || null,
+                  password: ownerPassword,
+                });
+                pushToast("College Owner account created", "success");
+                setOwnerName("");
+                setOwnerEmail("");
+                setOwnerPhone("");
+                setOwnerPassword("");
+                refetchOwners();
+                refetchUsers();
+              } catch (err) {
+                pushToast(getApiError(err, "Failed to create owner account"), "error");
+              } finally {
+                setCreatingOwner(false);
+              }
+            }}
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5"
+          >
+            <Input
+              required
+              value={ownerName}
+              onChange={(e) => setOwnerName(e.target.value)}
+              placeholder="Owner Full Name *"
+              aria-label="College Owner Full Name"
+            />
+            <Input
+              required
+              type="email"
+              value={ownerEmail}
+              onChange={(e) => setOwnerEmail(e.target.value)}
+              placeholder="owner@college.edu *"
+              aria-label="College Owner Email"
+            />
+            <Input
+              value={ownerPhone}
+              onChange={(e) => setOwnerPhone(e.target.value)}
+              placeholder="Mobile (Optional)"
+              aria-label="College Owner Mobile"
+            />
+            <Input
+              required
+              type="password"
+              minLength={8}
+              value={ownerPassword}
+              onChange={(e) => setOwnerPassword(e.target.value)}
+              placeholder="Password (8+ chars) *"
+              aria-label="College Owner Password"
+            />
+            <Button type="submit" variant="primary" size="sm" disabled={creatingOwner}>
+              <UserPlus className="h-3.5 w-3.5" />
+              {creatingOwner ? "Creating..." : "Create Owner"}
+            </Button>
+          </form>
+
+          {collegeOwners.length > 0 ? (
+            <div className="space-y-2 text-xs">
+              {collegeOwners.map((o) => (
+                <div
+                  key={o.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3"
+                >
+                  <div>
+                    <div className="flex items-center gap-2 font-bold text-sm text-slate-900">
+                      <span>{o.full_name}</span>
+                      <Badge tone={o.is_active ? "green" : "red"}>{o.is_active ? "Active" : "Suspended"}</Badge>
+                      <Badge tone="default">COLLEGE_OWNER</Badge>
+                    </div>
+                    <div className="text-slate-500 mt-0.5">
+                      {o.email} {o.phone ? `• ${o.phone}` : ""} • Read-Only Analytics
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant={o.is_active ? "danger" : "success"}
+                    onClick={async () => {
+                      try {
+                        await api.patch(`/admin/users/${o.id}/status`, { is_active: !o.is_active });
+                        pushToast(`College Owner ${!o.is_active ? "activated" : "suspended"}`, "info");
+                        refetchOwners();
+                        refetchUsers();
+                      } catch (err) {
+                        pushToast(getApiError(err), "error");
+                      }
+                    }}
+                  >
+                    {o.is_active ? "Suspend Access" : "Activate Access"}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white/80 p-3 text-xs text-slate-500">
+              No College Owner accounts provisioned yet. Use the form above to create one.
+            </div>
+          )}
+        </Card>
+      )}
+
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="font-bold text-slate-900 flex items-center gap-2">
@@ -222,6 +352,7 @@ export const OrdersUsersTab: React.FC<OrdersUsersTabProps> = ({
             <option value="customer">Customers</option>
             <option value="staff">Staff</option>
             <option value="admin">Admins</option>
+            <option value="owner">College Owners</option>
           </Select>
         </div>
 
@@ -258,6 +389,7 @@ export const OrdersUsersTab: React.FC<OrdersUsersTabProps> = ({
                     <option value="canteen_manager">canteen_manager</option>
                     <option value="college_admin">college_admin</option>
                     <option value="super_admin">super_admin</option>
+                    {isCollegeAdmin && <option value="COLLEGE_OWNER">COLLEGE_OWNER</option>}
                   </Select>
                   <Button
                     size="sm"

@@ -90,6 +90,13 @@ class StaffCreateRequest(BaseModel):
     assigned_kitchen_id: Optional[UUID] = None
 
 
+class OwnerCreateRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=160)
+    email: EmailStr
+    phone: Optional[str] = Field(default=None, min_length=8, max_length=20)
+    password: str = Field(min_length=8, max_length=128)
+
+
 class UserRoleAssignRequest(BaseModel):
     role_names: list[str] = Field(min_length=1)
     canteen_id: Optional[UUID] = None

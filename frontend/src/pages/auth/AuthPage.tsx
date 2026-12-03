@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
-import { ShieldCheck, Sparkles } from "lucide-react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { ArrowRight, Building2, ShieldCheck, Sparkles } from "lucide-react";
 import { api, getApiError } from "../../api/client";
 import { useAppStore } from "../../store/useAppStore";
 import { BrandLogo } from "../../components/branding/BrandLogo";
 import { Badge, Button, Card, Input, useToast } from "../../components/ui/Primitives";
+import { isCollegeOwnerUser } from "../owner/OwnerFormatters";
 
 const DEMO_USERS = import.meta.env.DEV
   ? [
@@ -47,12 +48,19 @@ export const AuthPage: React.FC<{ initialMode?: "login" | "register" | "reset" }
   }, [urlToken]);
 
   const navigate = useNavigate();
-  const { setAuth } = useAppStore();
+  const { user, setAuth } = useAppStore();
   const { pushToast } = useToast();
+
+  useEffect(() => {
+    if (isCollegeOwnerUser(user)) {
+      navigate("/owner", { replace: true });
+    }
+  }, [user, navigate]);
 
   const routeAfterAuth = (roles: string[], redirectPath?: string) => {
     if (redirectPath) return navigate(redirectPath);
-    if (roles.includes("kitchen_staff")) navigate("/kitchen");
+    if (roles.includes("COLLEGE_OWNER")) navigate("/owner");
+    else if (roles.includes("kitchen_staff")) navigate("/kitchen");
     else if (roles.includes("cashier")) navigate("/cashier");
     else if (roles.includes("pickup_staff")) navigate("/pickup");
     else if (roles.includes("inventory_manager")) navigate("/inventory");
@@ -292,6 +300,28 @@ export const AuthPage: React.FC<{ initialMode?: "login" | "register" | "reset" }
 
           <div className="mt-5 rounded-xl border border-[#76010d]/20 bg-[#fdf8f0] p-3 text-xs text-[#380106]">
             <strong>Visiting campus?</strong> You can skip login and order directly as a <strong>Guest</strong> at checkout with Razorpay payment and your signed QR pickup token.
+          </div>
+
+          <div className="mt-4 border-t border-slate-100 pt-4">
+            <Link
+              to="/owner/login"
+              className="flex w-full items-center justify-between gap-3 rounded-2xl border border-[#380106]/20 bg-gradient-to-r from-[#380106] to-[#76010d] px-4 py-3.5 text-left text-white shadow-sm transition hover:opacity-95"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/15 text-[#fdedce]">
+                  <Building2 className="h-5 w-5" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm font-extrabold tracking-tight text-white">
+                    College Owner Login
+                  </div>
+                  <div className="truncate text-[11px] font-medium text-[#fdedce]/85">
+                    Executive cafeteria sales &amp; business analytics
+                  </div>
+                </div>
+              </div>
+              <ArrowRight className="h-4 w-4 shrink-0 text-[#fdedce]" />
+            </Link>
           </div>
         </Card>
 

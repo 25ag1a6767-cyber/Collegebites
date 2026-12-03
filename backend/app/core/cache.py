@@ -28,6 +28,7 @@ NS_MENU = "menu"
 NS_BOARD = "board"
 NS_QUEUE = "queue"
 NS_REPORTS = "reports"
+NS_OWNER_ANALYTICS = "owner_analytics"
 NS_AUTH = "auth"
 NS_CAMPUS_INTEL = "campus_intel"
 NS_COMMAND_CENTER = "command_center"
@@ -332,6 +333,7 @@ def invalidate_board_and_queue(canteen_id: Optional[UUID | str] = None) -> None:
     cache_manager.invalidate_namespace(NS_CANTEENS)
     cache_manager.invalidate_namespace(NS_CAMPUS_INTEL)
     cache_manager.invalidate_namespace(NS_COMMAND_CENTER)
+    cache_manager.invalidate_namespace(NS_OWNER_ANALYTICS)
     if canteen_id is not None:
         cache_manager.invalidate_namespace(_ns_scoped(NS_BOARD, canteen_id))
         cache_manager.invalidate_namespace(_ns_scoped(NS_QUEUE, canteen_id))
@@ -360,6 +362,7 @@ def invalidate_announcements() -> None:
 
 def invalidate_reports(canteen_id: Optional[UUID | str] = None) -> None:
     cache_manager.invalidate_namespace(NS_REPORTS)
+    cache_manager.invalidate_namespace(NS_OWNER_ANALYTICS)
     if canteen_id is not None:
         cache_manager.invalidate_namespace(_ns_scoped(NS_REPORTS, canteen_id))
 

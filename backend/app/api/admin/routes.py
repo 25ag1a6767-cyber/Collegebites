@@ -14,6 +14,7 @@ from app.core.database import get_db
 from app.core.permissions import (
     ROLE_CANTEEN_MANAGER,
     ROLE_COLLEGE_ADMIN,
+    ROLE_COLLEGE_OWNER,
     ROLE_SUPER_ADMIN,
     AuthenticatedPrincipal,
     client_ip_from_request,
@@ -33,12 +34,13 @@ from app.models.auth import (
     StaffProfile,
     User,
     UserPermission,
+    UserRole,
 )
 from app.models.college import CollegeHoliday, Counter, DiningTable, Kitchen, KitchenStation, PickupLocation
 from app.models.order import Order, OrderItem
 from app.models.payment import Payment, PickupToken
 from app.models.system import AuditLog, SystemEvent
-from app.schemas.auth import StaffCreateRequest, UserOut, UserRoleAssignRequest
+from app.schemas.auth import OwnerCreateRequest, StaffCreateRequest, UserOut, UserRoleAssignRequest
 from app.schemas.order import OrderOut
 from app.schemas.college import (
     CanteenCreate,
@@ -338,6 +340,8 @@ def create_staff(
         if any(r == ROLE_SUPER_ADMIN for r in payload.role_names):
             raise HTTPException(status_code=403, detail="Only super_admin may create super_admin accounts")
     if ROLE_CANTEEN_MANAGER in principal.roles and not principal.has_role(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN):
+        if any(r == ROLE_COLLEGE_OWNER for r in payload.role_names):
+            raise HTTPException(status_code=403, detail="Only Super Admin or College Admin may create College Owner accounts")
         if any(r in {"super_admin", "college_admin"} for r in payload.role_names):
             payload.role_names = [r for r in payload.role_names if r not in {"super_admin", "college_admin"}]
         if not payload.role_names:
@@ -345,6 +349,55 @@ def create_staff(
         scoped_cid = scoped_canteen_for_principal(principal, payload.assigned_canteen_id)
         payload.assigned_canteen_id = scoped_cid
     return auth_service.create_staff_user(db, payload, principal.user.id, client_ip_from_request(request))
+
+
+@router.get("/owners", response_model=list[UserOut])
+def list_college_owners(
+    principal: AuthenticatedPrincipal = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    from app.core.permissions import load_users_roles_and_permissions_batch
+
+    owners = list(
+        db.scalars(
+            select(User)
+            .join(UserRole, UserRole.user_id == User.id)
+            .join(Role, Role.id == UserRole.role_id)
+            .where(Role.name == ROLE_COLLEGE_OWNER)
+            .order_by(User.created_at.desc())
+        ).all()
+    )
+    if not owners:
+        return []
+    rbac_map = load_users_roles_and_permissions_batch(db, [u.id for u in owners])
+    return [
+        UserOut(
+            id=u.id,
+            email=u.email,
+            phone=u.phone,
+            full_name=u.full_name,
+            user_kind=u.user_kind,
+            is_active=u.is_active,
+            is_verified=u.is_verified,
+            roles=sorted(rbac_map[u.id][0]),
+            permissions=sorted(rbac_map[u.id][1]),
+            assigned_canteen_id=None,
+            created_at=u.created_at,
+        )
+        for u in owners
+    ]
+
+
+@router.post("/owners", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+def create_college_owner(
+    payload: OwnerCreateRequest,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN)),
+    db: Session = Depends(get_db),
+):
+    return auth_service.create_college_owner_user(
+        db, payload, principal.user.id, client_ip_from_request(request)
+    )
 
 
 @router.patch("/users/{user_id}/roles", response_model=UserOut)

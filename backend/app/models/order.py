@@ -98,6 +98,7 @@ class Order(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_orders_canteen_status_completed", "canteen_id", "status", "completed_at"),
         Index("ix_orders_created_at", "created_at"),
         Index("ix_orders_active_deadline", "status", "prep_deadline_at", "is_delayed"),
+        Index("ix_orders_payment_confirmed_at", "payment_status", "confirmed_at"),
     )
 
     order_number: Mapped[str] = mapped_column(String(40), nullable=False, unique=True, index=True)
@@ -159,6 +160,7 @@ class OrderItem(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __table_args__ = (
         Index("ix_order_items_food_item_id", "food_item_id"),
         Index("ix_order_items_prep_status", "prep_status"),
+        Index("ix_order_items_order_food", "order_id", "food_item_id"),
     )
 
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)

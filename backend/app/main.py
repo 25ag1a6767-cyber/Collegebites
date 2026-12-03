@@ -21,6 +21,7 @@ from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.api.owner.routes import router as owner_router
 from app.api.router import api_router
 from app.core.cache import cache_manager
 from app.core.config import settings
@@ -160,6 +161,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(api_router, prefix=settings.API_PREFIX)
+    app.include_router(owner_router)
 
     @app.get("/health", tags=["Health"])
     def health(response: Response):

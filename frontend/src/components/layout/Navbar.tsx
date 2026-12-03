@@ -83,7 +83,8 @@ export const Navbar: React.FC = () => {
     location.pathname.startsWith("/board") ||
     location.pathname.startsWith("/display") ||
     location.pathname.startsWith("/tv") ||
-    location.pathname.startsWith("/kiosk")
+    location.pathname.startsWith("/kiosk") ||
+    location.pathname.startsWith("/owner")
   ) {
     return null;
   }

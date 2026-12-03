@@ -83,9 +83,15 @@ def upgrade() -> None:
             ),
         ),
     ]
-    for name, col in qr_cols:
-        if not _col_exists(conn, "order_qr_codes", name):
-            op.add_column("order_qr_codes", col)
+    if dialect == "sqlite":
+        with op.batch_alter_table("order_qr_codes") as batch_op:
+            for name, col in qr_cols:
+                if not _col_exists(conn, "order_qr_codes", name):
+                    batch_op.add_column(col)
+    else:
+        for name, col in qr_cols:
+            if not _col_exists(conn, "order_qr_codes", name):
+                op.add_column("order_qr_codes", col)
 
     if not _idx_exists(conn, "order_qr_codes", "ix_order_qr_codes_kitchen_qr_token_hash"):
         op.create_index(
@@ -100,9 +106,15 @@ def downgrade() -> None:
     conn = op.get_bind()
     if _idx_exists(conn, "order_qr_codes", "ix_order_qr_codes_kitchen_qr_token_hash"):
         op.drop_index("ix_order_qr_codes_kitchen_qr_token_hash", table_name="order_qr_codes")
-    for col in ("kitchen_qr_scanned_by_user_id", "kitchen_qr_used_at", "kitchen_qr_payload_encoded", "kitchen_qr_token_hash"):
-        if _col_exists(conn, "order_qr_codes", col):
-            op.drop_column("order_qr_codes", col)
+    if conn.dialect.name == "sqlite":
+        with op.batch_alter_table("order_qr_codes") as batch_op:
+            for col in ("kitchen_qr_scanned_by_user_id", "kitchen_qr_used_at", "kitchen_qr_payload_encoded", "kitchen_qr_token_hash"):
+                if _col_exists(conn, "order_qr_codes", col):
+                    batch_op.drop_column(col)
+    else:
+        for col in ("kitchen_qr_scanned_by_user_id", "kitchen_qr_used_at", "kitchen_qr_payload_encoded", "kitchen_qr_token_hash"):
+            if _col_exists(conn, "order_qr_codes", col):
+                op.drop_column("order_qr_codes", col)
 
     if _idx_exists(conn, "orders", "ix_orders_active_deadline"):
         op.drop_index("ix_orders_active_deadline", table_name="orders")

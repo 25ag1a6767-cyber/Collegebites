@@ -26,6 +26,16 @@ ROLE_INVENTORY_MANAGER = "inventory_manager"
 ROLE_PICKUP_STAFF = "pickup_staff"
 ROLE_FOOD_SAFETY_INSPECTOR = "food_safety_inspector"
 ROLE_CUSTOMER = "customer"
+ROLE_COLLEGE_OWNER = "COLLEGE_OWNER"
+
+OWNER_TOKEN_SCOPE = "owner_analytics"
+
+_OWNER_ALLOWED_PATH_PREFIXES = ("/api/owner/",)
+_OWNER_ALLOWED_EXACT_PATHS = (
+    "/api/v1/auth/logout",
+    "/api/v1/auth/me",
+    "/api/v1/auth/refresh",
+)
 
 ALL_ROLES = [
     ROLE_SUPER_ADMIN,
@@ -37,6 +47,7 @@ ALL_ROLES = [
     ROLE_PICKUP_STAFF,
     ROLE_FOOD_SAFETY_INSPECTOR,
     ROLE_CUSTOMER,
+    ROLE_COLLEGE_OWNER,
 ]
 
 ROLE_PERMISSIONS_MAP: dict[str, list[str]] = {
@@ -205,6 +216,9 @@ ROLE_PERMISSIONS_MAP: dict[str, list[str]] = {
         "support:create_own",
         "profile:manage_own",
     ],
+    ROLE_COLLEGE_OWNER: [
+        "owner_analytics:view",
+    ],
 }
 
 
@@ -216,6 +230,7 @@ class AuthenticatedPrincipal:
     permissions: set[str]
     assigned_canteen_id: Optional[UUID]
     assigned_counter_id: Optional[UUID] = None
+    token_scope: Optional[str] = None
 
     def has_role(self, *role_names: str) -> bool:
         return bool(self.roles.intersection(role_names))
@@ -435,8 +450,22 @@ def get_optional_principal(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User account inactive or missing")
 
     roles, permissions, assigned_canteen_id = load_user_roles_and_permissions(db, user.id)
+    token_scope = payload.get("scope") if isinstance(payload.get("scope"), str) else None
+
+    # Strict session isolation: COLLEGE_OWNER sessions can ONLY access /api/owner/* and core auth lifecycle endpoints.
+    if token_scope == OWNER_TOKEN_SCOPE or ROLE_COLLEGE_OWNER in roles:
+        req_path = request.url.path or ""
+        allowed_owner_path = req_path in _OWNER_ALLOWED_EXACT_PATHS or any(
+            req_path.startswith(prefix) for prefix in _OWNER_ALLOWED_PATH_PREFIXES
+        )
+        if not allowed_owner_path:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="College Owner sessions are restricted to read-only owner analytics.",
+            )
+
     assigned_counter_id: Optional[UUID] = None
-    if not roles.intersection({ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER}) and roles.intersection(
+    if not roles.intersection({ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER, ROLE_COLLEGE_OWNER}) and roles.intersection(
         {ROLE_CASHIER, ROLE_KITCHEN_STAFF, ROLE_PICKUP_STAFF}
     ):
         assigned_counter_id = db.scalar(select(StaffProfile.assigned_counter_id).where(StaffProfile.user_id == user.id))
@@ -447,6 +476,7 @@ def get_optional_principal(
         permissions=permissions,
         assigned_canteen_id=assigned_canteen_id,
         assigned_counter_id=assigned_counter_id,
+        token_scope=token_scope,
     )
 
 
@@ -455,6 +485,22 @@ def get_current_principal(
 ) -> AuthenticatedPrincipal:
     if principal is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+    return principal
+
+
+def require_college_owner(
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+) -> AuthenticatedPrincipal:
+    """Strict RBAC guard for College Owner endpoints (exclusively COLLEGE_OWNER with owner_analytics scope)."""
+    if (
+        ROLE_COLLEGE_OWNER not in principal.roles
+        or principal.roles != {ROLE_COLLEGE_OWNER}
+        or principal.token_scope != OWNER_TOKEN_SCOPE
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="College Owner authentication required.",
+        )
     return principal
 
 

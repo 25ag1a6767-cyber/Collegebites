@@ -55,9 +55,10 @@ def ensure_roles_and_permissions(db: Session) -> dict[str, Role]:
     for role_name in ALL_ROLES:
         role = db.scalar(select(Role).where(Role.name == role_name))
         if not role:
+            display = "College Owner" if role_name == "COLLEGE_OWNER" else role_name.replace("_", " ").title()
             role = Role(
                 name=role_name,
-                display_name=role_name.replace("_", " ").title(),
+                display_name=display,
                 description=f"System role: {role_name}",
                 is_system=True,
             )
@@ -480,6 +481,7 @@ def seed_initial_college_data(db: Session, create_demo_users: bool = True) -> di
             ("inventory@collegebites.edu", "+919000000006", "Inventory Lead", "Staff@12345", "staff", ["inventory_manager"], main_canteen.id, None),
             ("pickup@collegebites.edu", "+919000000007", "Pickup Counter Staff", "Staff@12345", "staff", ["pickup_staff"], main_canteen.id, main_c2.id),
             ("inspector@collegebites.edu", "+919000000008", "Food Safety Inspector", "Staff@12345", "staff", ["food_safety_inspector"], None, None),
+            ("owner@collegebites.edu", "+919000000009", "College Owner", "Owner@12345", "owner", ["COLLEGE_OWNER"], None, None),
             ("student@collegebites.edu", "+919876543210", "Aarav Sharma", "Student@12345", "customer", ["customer"], None, None),
         ]
         for idx, (email, phone, name, pw, kind, rnames, cid, cnt_id) in enumerate(demo_accounts):
@@ -499,7 +501,7 @@ def seed_initial_college_data(db: Session, create_demo_users: bool = True) -> di
             if kind == "customer":
                 db.add(CustomerProfile(user_id=u.id, college_id_number="25AG1A6767", department="CSE (AI & DS)"))
                 db.add(LoyaltyAccount(user_id=u.id, referral_code="CBSTUDENT1", points_balance=120, lifetime_points=120))
-            else:
+            elif kind != "owner":
                 db.add(
                     StaffProfile(
                         user_id=u.id,

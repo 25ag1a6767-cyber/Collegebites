@@ -13,6 +13,8 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.permissions import (
     ALL_ROLES,
+    OWNER_TOKEN_SCOPE,
+    ROLE_COLLEGE_OWNER,
     ROLE_CUSTOMER,
     load_user_roles_and_permissions,
 )
@@ -30,8 +32,10 @@ from app.integrations.email_provider import resolve_email_provider, send_passwor
 from app.models.auth import (
     CustomerProfile,
     PasswordResetToken,
+    Permission,
     RefreshToken,
     Role,
+    RolePermission,
     SessionRecord,
     StaffProfile,
     User,
@@ -41,6 +45,7 @@ from app.models.promotion import LoyaltyAccount, LoyaltyTransaction
 from app.schemas.auth import (
     ChangePasswordRequest,
     LoginRequest,
+    OwnerCreateRequest,
     PasswordResetConfirmRequest,
     PasswordResetRequest,
     PasswordResetRequestResponse,
@@ -64,6 +69,36 @@ def recompute_loyalty_tier(acct: LoyaltyAccount) -> None:
         acct.tier_level = "BRONZE"
 
 
+def _ensure_college_owner_role(db: Session) -> Role:
+    role = db.scalar(select(Role).where(Role.name == ROLE_COLLEGE_OWNER))
+    if not role:
+        role = Role(
+            name=ROLE_COLLEGE_OWNER,
+            display_name="College Owner",
+            description="Read-only executive cafeteria analytics role",
+            is_system=True,
+        )
+        db.add(role)
+        db.flush()
+    perm = db.scalar(select(Permission).where(Permission.code == "owner_analytics:view"))
+    if not perm:
+        perm = Permission(
+            code="owner_analytics:view",
+            resource="owner_analytics",
+            action="view",
+            description="Read-only College Owner analytics access",
+        )
+        db.add(perm)
+        db.flush()
+    link = db.scalar(
+        select(RolePermission).where(RolePermission.role_id == role.id, RolePermission.permission_id == perm.id)
+    )
+    if not link:
+        db.add(RolePermission(role_id=role.id, permission_id=perm.id))
+        db.flush()
+    return role
+
+
 def build_user_out(
     db: Session,
     user: User,
@@ -74,7 +109,7 @@ def build_user_out(
         preloaded_rbac if preloaded_rbac is not None else load_user_roles_and_permissions(db, user.id)
     )
     assigned_counter_id: Optional[UUID] = None
-    if user.user_kind != "customer":
+    if user.user_kind not in ("customer", "owner"):
         staff_prof = db.scalar(select(StaffProfile).where(StaffProfile.user_id == user.id))
         if staff_prof:
             assigned_counter_id = staff_prof.assigned_counter_id
@@ -95,7 +130,11 @@ def build_user_out(
 
 
 def _issue_session_tokens(
-    db: Session, user: User, device_info: Optional[str] = None, ip_address: Optional[str] = None
+    db: Session,
+    user: User,
+    device_info: Optional[str] = None,
+    ip_address: Optional[str] = None,
+    token_scope: Optional[str] = None,
 ) -> TokenResponse:
     now = datetime.now(timezone.utc)
     session_rec = SessionRecord(
@@ -113,10 +152,12 @@ def _issue_session_tokens(
         session_id=str(session_rec.id),
         roles=sorted(roles),
         permissions=sorted(perms),
+        token_scope=token_scope,
     )
     refresh_jwt, jti, refresh_exp = create_refresh_token(
         subject=str(user.id),
         session_id=str(session_rec.id),
+        token_scope=token_scope,
     )
     db.add(
         RefreshToken(
@@ -261,6 +302,13 @@ def login_user(db: Session, data: LoginRequest, ip_address: Optional[str] = None
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
 
+    roles, _, _ = load_user_roles_and_permissions(db, user.id)
+    if ROLE_COLLEGE_OWNER in roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="College Owner accounts must sign in using the College Owner Login option.",
+        )
+
     record_audit_log(
         db,
         action="user.login",
@@ -271,6 +319,62 @@ def login_user(db: Session, data: LoginRequest, ip_address: Optional[str] = None
         ip_address=ip_address,
     )
     return _issue_session_tokens(db, user, device_info=data.device_info, ip_address=ip_address)
+
+
+def login_college_owner(db: Session, data: LoginRequest, ip_address: Optional[str] = None) -> TokenResponse:
+    """Dedicated authentication flow strictly for authorized COLLEGE_OWNER accounts."""
+    ident = data.identifier.strip()
+    digits = "".join(ch for ch in ident if ch.isdigit())
+    phone_candidates = {ident}
+    if len(digits) == 10:
+        phone_candidates.add(digits)
+        phone_candidates.add(f"+91{digits}")
+        phone_candidates.add(f"91{digits}")
+    elif len(digits) == 12 and digits.startswith("91"):
+        phone_candidates.add(f"+{digits}")
+        phone_candidates.add(digits[-10:])
+    user = db.scalar(
+        select(User).where(or_(User.email == ident.lower(), User.phone.in_(phone_candidates)))
+    )
+    pw_ok = bool(
+        user
+        and user.password_hash
+        and (
+            verify_password(data.password, user.password_hash)
+            or (data.password != data.password.strip() and verify_password(data.password.strip(), user.password_hash))
+        )
+    )
+    if not user or not pw_ok:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+    if not user.is_active:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is deactivated")
+
+    roles, _, _ = load_user_roles_and_permissions(db, user.id)
+    if roles != {ROLE_COLLEGE_OWNER}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This login is restricted to authorized College Owner accounts.",
+        )
+
+    record_audit_log(
+        db,
+        action="owner.login",
+        entity_type="user",
+        entity_id=str(user.id),
+        actor_user_id=user.id,
+        actor_role=ROLE_COLLEGE_OWNER,
+        ip_address=ip_address,
+    )
+    return _issue_session_tokens(
+        db,
+        user,
+        device_info=data.device_info,
+        ip_address=ip_address,
+        token_scope=OWNER_TOKEN_SCOPE,
+    )
 
 
 def refresh_user_session(db: Session, raw_refresh_token: str, ip_address: Optional[str] = None) -> TokenResponse:
@@ -322,7 +426,22 @@ def refresh_user_session(db: Session, raw_refresh_token: str, ip_address: Option
     if not session_rec or session_rec.revoked_at is not None or not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session invalid")
 
-    new_refresh_jwt, new_jti, new_exp = create_refresh_token(subject=str(user.id), session_id=str(session_rec.id))
+    incoming_scope = payload.get("scope") if isinstance(payload.get("scope"), str) else None
+    roles, perms, assigned_cid = load_user_roles_and_permissions(db, user.id)
+    if ROLE_COLLEGE_OWNER in roles:
+        if roles != {ROLE_COLLEGE_OWNER} or incoming_scope != OWNER_TOKEN_SCOPE:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Owner session invalid")
+        next_scope: Optional[str] = OWNER_TOKEN_SCOPE
+    elif incoming_scope == OWNER_TOKEN_SCOPE:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Owner session no longer valid")
+    else:
+        next_scope = None
+
+    new_refresh_jwt, new_jti, new_exp = create_refresh_token(
+        subject=str(user.id),
+        session_id=str(session_rec.id),
+        token_scope=next_scope,
+    )
     token_rec.revoked_at = now
     token_rec.replaced_by_jti = new_jti
     db.add(
@@ -334,12 +453,12 @@ def refresh_user_session(db: Session, raw_refresh_token: str, ip_address: Option
             expires_at=new_exp,
         )
     )
-    roles, perms, assigned_cid = load_user_roles_and_permissions(db, user.id)
     access_token = create_access_token(
         subject=str(user.id),
         session_id=str(session_rec.id),
         roles=sorted(roles),
         permissions=sorted(perms),
+        token_scope=next_scope,
     )
     db.commit()
     return TokenResponse(
@@ -565,6 +684,49 @@ def confirm_password_reset(db: Session, data: PasswordResetConfirmRequest, ip_ad
         invalidate_auth_session(sess.id)
 
 
+def create_college_owner_user(
+    db: Session,
+    data: OwnerCreateRequest,
+    actor_user_id: UUID,
+    ip_address: Optional[str] = None,
+) -> UserOut:
+    """Create a dedicated read-only COLLEGE_OWNER account (Super Admin / College Admin only)."""
+    clean_phone = data.phone.strip() if data.phone and data.phone.strip() else None
+    conditions = [User.email == data.email.lower()]
+    if clean_phone:
+        conditions.append(User.phone == clean_phone)
+    existing = db.scalar(select(User).where(or_(*conditions)))
+    if existing:
+        raise HTTPException(status_code=409, detail="User with this email or phone already exists")
+
+    owner_role = _ensure_college_owner_role(db)
+    user = User(
+        email=data.email.lower(),
+        phone=clean_phone,
+        full_name=data.full_name.strip(),
+        password_hash=hash_password(data.password),
+        user_kind="owner",
+        is_active=True,
+        is_verified=True,
+    )
+    db.add(user)
+    db.flush()
+    db.add(UserRole(user_id=user.id, role_id=owner_role.id, canteen_id=None))
+
+    record_audit_log(
+        db,
+        action="owner.created",
+        entity_type="user",
+        entity_id=str(user.id),
+        actor_user_id=actor_user_id,
+        ip_address=ip_address,
+        details={"email": user.email, "role": ROLE_COLLEGE_OWNER},
+    )
+    db.commit()
+    db.refresh(user)
+    return build_user_out(db, user)
+
+
 def create_staff_user(
     db: Session,
     data: StaffCreateRequest,
@@ -574,6 +736,11 @@ def create_staff_user(
     for r in data.role_names:
         if r not in ALL_ROLES:
             raise HTTPException(status_code=400, detail=f"Invalid role: {r}")
+    if ROLE_COLLEGE_OWNER in data.role_names and len(set(data.role_names)) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="COLLEGE_OWNER role must be assigned exclusively and cannot be combined with other roles",
+        )
 
     existing = db.scalar(
         select(User).where(
@@ -587,7 +754,13 @@ def create_staff_user(
     if existing_emp:
         raise HTTPException(status_code=409, detail="Employee code already exists")
 
-    user_kind = "admin" if any(r in {"super_admin", "college_admin"} for r in data.role_names) else "staff"
+    if ROLE_COLLEGE_OWNER in data.role_names:
+        user_kind = "owner"
+        _ensure_college_owner_role(db)
+    elif any(r in {"super_admin", "college_admin"} for r in data.role_names):
+        user_kind = "admin"
+    else:
+        user_kind = "staff"
     user = User(
         email=data.email.lower(),
         phone=data.phone.strip() if data.phone else None,
@@ -600,20 +773,22 @@ def create_staff_user(
     db.add(user)
     db.flush()
 
-    db.add(
-        StaffProfile(
-            user_id=user.id,
-            employee_code=data.employee_code,
-            designation=data.designation,
-            assigned_canteen_id=data.assigned_canteen_id,
-            assigned_counter_id=data.assigned_counter_id,
-            assigned_kitchen_id=data.assigned_kitchen_id,
+    if user_kind != "owner":
+        db.add(
+            StaffProfile(
+                user_id=user.id,
+                employee_code=data.employee_code,
+                designation=data.designation,
+                assigned_canteen_id=data.assigned_canteen_id,
+                assigned_counter_id=data.assigned_counter_id,
+                assigned_kitchen_id=data.assigned_kitchen_id,
+            )
         )
-    )
     for role_name in data.role_names:
         role = db.scalar(select(Role).where(Role.name == role_name))
         if role:
-            db.add(UserRole(user_id=user.id, role_id=role.id, canteen_id=data.assigned_canteen_id))
+            canteen_scope = None if role_name == ROLE_COLLEGE_OWNER else data.assigned_canteen_id
+            db.add(UserRole(user_id=user.id, role_id=role.id, canteen_id=canteen_scope))
 
     record_audit_log(
         db,
@@ -643,6 +818,21 @@ def assign_user_roles(
     for r in data.role_names:
         if r not in ALL_ROLES:
             raise HTTPException(status_code=400, detail=f"Invalid role: {r}")
+    if ROLE_COLLEGE_OWNER in data.role_names and len(set(data.role_names)) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="COLLEGE_OWNER role must be assigned exclusively and cannot be combined with other roles",
+        )
+
+    prev_roles, _, _ = load_user_roles_and_permissions(db, user.id)
+    switching_owner_boundary = (ROLE_COLLEGE_OWNER in prev_roles) != (ROLE_COLLEGE_OWNER in data.role_names)
+    if ROLE_COLLEGE_OWNER in data.role_names:
+        _ensure_college_owner_role(db)
+        user.user_kind = "owner"
+    elif ROLE_COLLEGE_OWNER in prev_roles:
+        user.user_kind = "admin" if any(r in {"super_admin", "college_admin"} for r in data.role_names) else (
+            "customer" if set(data.role_names) == {ROLE_CUSTOMER} else "staff"
+        )
 
     existing_links = db.scalars(select(UserRole).where(UserRole.user_id == user.id)).all()
     for link in existing_links:
@@ -652,24 +842,25 @@ def assign_user_roles(
     for role_name in data.role_names:
         role = db.scalar(select(Role).where(Role.name == role_name))
         if role:
-            db.add(UserRole(user_id=user.id, role_id=role.id, canteen_id=data.canteen_id))
+            canteen_scope = None if role_name == ROLE_COLLEGE_OWNER else data.canteen_id
+            db.add(UserRole(user_id=user.id, role_id=role.id, canteen_id=canteen_scope))
 
     revoked_sessions: list[SessionRecord] = []
     if data.is_active is not None:
         user.is_active = data.is_active
-        if not data.is_active:
-            now = datetime.now(timezone.utc)
-            revoked_sessions = list(
-                db.scalars(
-                    select(SessionRecord).where(SessionRecord.user_id == user.id, SessionRecord.revoked_at.is_(None))
-                ).all()
-            )
-            for sess in revoked_sessions:
-                sess.revoked_at = now
-            for tok in db.scalars(
-                select(RefreshToken).where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
-            ).all():
-                tok.revoked_at = now
+    if (data.is_active is False) or switching_owner_boundary:
+        now = datetime.now(timezone.utc)
+        revoked_sessions = list(
+            db.scalars(
+                select(SessionRecord).where(SessionRecord.user_id == user.id, SessionRecord.revoked_at.is_(None))
+            ).all()
+        )
+        for sess in revoked_sessions:
+            sess.revoked_at = now
+        for tok in db.scalars(
+            select(RefreshToken).where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))
+        ).all():
+            tok.revoked_at = now
 
     staff_prof = db.scalar(select(StaffProfile).where(StaffProfile.user_id == user.id))
     if staff_prof and data.canteen_id is not None:

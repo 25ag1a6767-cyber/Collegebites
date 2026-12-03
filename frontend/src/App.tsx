@@ -1,5 +1,5 @@
 import React, { Suspense, lazy } from "react";
-import { BrowserRouter, Link, Navigate, Route, Routes } from "react-router-dom";
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Navbar } from "./components/layout/Navbar";
 import { OfflineBanner } from "./components/layout/OfflineBanner";
@@ -60,6 +60,15 @@ const CampusIntelligencePage = lazy(() =>
 const CommandCenterPage = lazy(() =>
   import("./pages/command-center/CommandCenterPage").then((m) => ({ default: m.CommandCenterPage }))
 );
+const OwnerLoginPage = lazy(() =>
+  import("./pages/owner/OwnerLoginPage").then((m) => ({ default: m.OwnerLoginPage }))
+);
+const OwnerDashboardPage = lazy(() =>
+  import("./pages/owner/OwnerDashboardPage").then((m) => ({ default: m.OwnerDashboardPage }))
+);
+const OwnerDetailedAnalyticsPage = lazy(() =>
+  import("./pages/owner/OwnerDetailedAnalyticsPage").then((m) => ({ default: m.OwnerDetailedAnalyticsPage }))
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -73,6 +82,56 @@ const queryClient = new QueryClient({
     },
   },
 });
+
+const RequireOwner: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const user = useAppStore((s) => s.user);
+  if (!user) {
+    return <Navigate to="/owner/login" replace />;
+  }
+  const roles = user.roles || [];
+  const isOwner = roles.includes("COLLEGE_OWNER") && roles.length === 1;
+  if (!isOwner) {
+    return (
+      <div className="min-h-screen bg-[#fdf8f0] flex items-center justify-center px-4 py-14">
+        <Card className="w-full max-w-md p-6 text-center space-y-3">
+          <BrandLogo size="md" className="mx-auto" />
+          <div className="text-lg font-extrabold text-slate-900">College Owner Access Only</div>
+          <p className="text-xs text-slate-500">
+            This dashboard is strictly restricted to authorized College Owner accounts.
+          </p>
+          <div className="flex justify-center gap-2 pt-1">
+            <Link to="/">
+              <Button variant="outline" size="sm">Return Home</Button>
+            </Link>
+            <Link to="/owner/login">
+              <Button variant="primary" size="sm">Owner Login</Button>
+            </Link>
+          </div>
+        </Card>
+      </div>
+    );
+  }
+  return <>{children}</>;
+};
+
+const OwnerSessionGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const user = useAppStore((s) => s.user);
+  const { pathname } = useLocation();
+  const isOwner = Boolean(user?.roles?.includes("COLLEGE_OWNER"));
+  if (isOwner && !pathname.startsWith("/owner")) {
+    return <Navigate to="/owner" replace />;
+  }
+  const isOwnerPath = pathname.startsWith("/owner");
+  return (
+    <div
+      className={`min-h-screen flex flex-col overflow-x-hidden bg-[#fdf8f0]/40 text-slate-900 ${
+        isOwnerPath ? "" : "pb-20 md:pb-0"
+      }`}
+    >
+      {children}
+    </div>
+  );
+};
 
 const RequireRole: React.FC<{ allowed: string[]; children: React.ReactNode }> = ({ allowed, children }) => {
   const user = useAppStore((s) => s.user);
@@ -117,12 +176,30 @@ export function App() {
       <QueryClientProvider client={queryClient}>
         <ToastProvider>
           <BrowserRouter>
-          <div className="min-h-screen flex flex-col overflow-x-hidden bg-[#fdf8f0]/40 text-slate-900 pb-20 md:pb-0">
+          <OwnerSessionGuard>
             <Navbar />
             <OfflineBanner />
             <main id="main-content" className="flex-1">
               <Suspense fallback={<BrandLoadingState message="Loading CollegeBites workspace..." />}>
                 <Routes>
+                  {/* Dedicated College Owner Login & Read-Only Analytics Portal */}
+                  <Route path="/owner/login" element={<OwnerLoginPage />} />
+                  <Route
+                    path="/owner"
+                    element={
+                      <RequireOwner>
+                        <OwnerDashboardPage />
+                      </RequireOwner>
+                    }
+                  />
+                  <Route
+                    path="/owner/analytics"
+                    element={
+                      <RequireOwner>
+                        <OwnerDetailedAnalyticsPage />
+                      </RequireOwner>
+                    }
+                  />
                   <Route path="/" element={<HomePage />} />
                   <Route path="/canteen/:canteenSlug" element={<HomePage />} />
                   <Route path="/campus-hub" element={<CampusIntelligencePage />} />
@@ -302,7 +379,7 @@ export function App() {
             </main>
             <BrandFooter />
             <MobileAppNav />
-          </div>
+          </OwnerSessionGuard>
           </BrowserRouter>
         </ToastProvider>
       </QueryClientProvider>

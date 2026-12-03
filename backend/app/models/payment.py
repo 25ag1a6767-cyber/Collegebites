@@ -28,6 +28,7 @@ class Payment(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_payments_order_status", "order_id", "status"),
         Index("ix_payments_order_created", "order_id", "created_at"),
         Index("ix_payments_status_created", "status", "created_at"),
+        Index("ix_payments_status_confirmed_at", "status", "confirmed_at"),
     )
 
     order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), nullable=False, index=True)

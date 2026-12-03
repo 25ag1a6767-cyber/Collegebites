@@ -3,10 +3,24 @@ import { useAppStore } from "../store/useAppStore";
 import { useOfflineStore } from "../store/useOfflineStore";
 
 const baseURL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
+const ownerBaseURL = `${baseURL.replace(/\/v1\/?$/, "").replace(/\/$/, "")}/owner`;
 
 export const api = axios.create({
   baseURL,
   timeout: 15000,
+});
+
+export const ownerApi = axios.create({
+  baseURL: ownerBaseURL,
+  timeout: 15000,
+});
+
+ownerApi.interceptors.request.use((config) => {
+  const state = useAppStore.getState();
+  if (state.accessToken) {
+    config.headers.Authorization = `Bearer ${state.accessToken}`;
+  }
+  return config;
 });
 
 api.interceptors.request.use((config) => {
@@ -77,6 +91,63 @@ api.interceptors.response.use(
       if (newToken) {
         original.headers.Authorization = `Bearer ${newToken}`;
         return api(original);
+      }
+    }
+    return Promise.reject(error);
+  }
+);
+
+ownerApi.interceptors.response.use(
+  (res) => {
+    const off = useOfflineStore.getState();
+    if (!off.isOnline || off.networkState !== "online") {
+      off.setNetworkStatus(true, "online");
+    }
+    return res;
+  },
+  async (error) => {
+    const original = error.config;
+    if (
+      original &&
+      String(original.method || "get").toLowerCase() === "get" &&
+      (typeof navigator === "undefined" || navigator.onLine !== false) &&
+      (!error.response || error.response.status >= 502)
+    ) {
+      const retryCount = Number(original._getRetryCount || 0);
+      if (retryCount < 1) {
+        original._getRetryCount = retryCount + 1;
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        return ownerApi(original);
+      }
+    }
+
+    if (
+      error.response?.status === 401 &&
+      original &&
+      !original._retry &&
+      !String(original.url || "").includes("/auth/login") &&
+      useAppStore.getState().refreshToken
+    ) {
+      original._retry = true;
+      if (!refreshingPromise) {
+        refreshingPromise = axios
+          .post(`${ownerBaseURL}/auth/refresh`, { refresh_token: useAppStore.getState().refreshToken })
+          .then((r) => {
+            useAppStore.getState().setAuth(r.data.access_token, r.data.refresh_token, r.data.user);
+            return r.data.access_token as string;
+          })
+          .catch(() => {
+            useAppStore.getState().logout();
+            return null;
+          })
+          .finally(() => {
+            refreshingPromise = null;
+          });
+      }
+      const newToken = await refreshingPromise;
+      if (newToken) {
+        original.headers.Authorization = `Bearer ${newToken}`;
+        return ownerApi(original);
       }
     }
     return Promise.reject(error);

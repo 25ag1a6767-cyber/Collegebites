@@ -47,6 +47,7 @@ def create_access_token(
     roles: List[str],
     permissions: List[str],
     expires_delta: Optional[timedelta] = None,
+    token_scope: Optional[str] = None,
 ) -> str:
     now = datetime.now(timezone.utc)
     expire = now + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
@@ -60,6 +61,8 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
+    if token_scope:
+        payload["scope"] = token_scope
     return jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
@@ -68,6 +71,7 @@ def create_refresh_token(
     session_id: str,
     jti: Optional[str] = None,
     expires_delta: Optional[timedelta] = None,
+    token_scope: Optional[str] = None,
 ) -> tuple[str, str, datetime]:
     now = datetime.now(timezone.utc)
     expire = now + (expires_delta or timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS))
@@ -80,6 +84,8 @@ def create_refresh_token(
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
+    if token_scope:
+        payload["scope"] = token_scope
     token = jwt.encode(payload, settings.SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return token, token_jti, expire
 
