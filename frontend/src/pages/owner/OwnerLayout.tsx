@@ -40,8 +40,8 @@ export const OwnerLayout: React.FC<OwnerLayoutProps> = ({
     }
     logout();
     qc.clear();
-    pushToast("Signed out of College Owner portal.", "info");
-    navigate("/owner/login", { replace: true });
+    pushToast("Signed out successfully.", "info");
+    navigate("/login", { replace: true });
   };
 
   return (

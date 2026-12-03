@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -19,6 +19,9 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  Cell,
+  LabelList,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -27,6 +30,7 @@ import {
 import { getApiError, ownerApi } from "../../api/client";
 import { useAppStore } from "../../store/useAppStore";
 import type { OwnerOverviewResponse } from "../../types/owner";
+import { ChartLegendInline, OwnerChartTooltipCard } from "./OwnerChartPrimitives";
 import {
   NO_DATA_LABEL,
   formatCompactINR,
@@ -132,7 +136,7 @@ const MetricCard: React.FC<MetricCardProps> = ({
 };
 
 const ChartEmptyState: React.FC<{ message?: string }> = ({ message = NO_DATA_LABEL }) => (
-  <div className="flex h-[200px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center">
+  <div className="flex h-[220px] w-full flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center">
     <p className="text-sm font-bold text-slate-500">{message}</p>
     <p className="mt-1 text-xs text-slate-400">Charts populate automatically from verified cafeteria payments.</p>
   </div>
@@ -140,6 +144,7 @@ const ChartEmptyState: React.FC<{ message?: string }> = ({ message = NO_DATA_LAB
 
 export const OwnerDashboardPage: React.FC = () => {
   const { user } = useAppStore();
+  const [topItemsMetric, setTopItemsMetric] = useState<"quantity" | "revenue">("quantity");
 
   const {
     data,
@@ -156,6 +161,33 @@ export const OwnerDashboardPage: React.FC = () => {
   const sym = data?.currency_symbol || "₹";
   const firstName = user?.full_name?.split(" ")[0] || "Owner";
 
+  const hourlyStats = useMemo(() => {
+    const pts = data?.charts.today_hourly_sales.points || [];
+    const active = pts.filter((p) => p.orders_count > 0);
+    if (!active.length) return { peak: null, avg: 0 };
+    const peak = active.reduce((best, cur) => (cur.revenue > best.revenue ? cur : best), active[0]);
+    const avg = active.reduce((s, p) => s + p.revenue, 0) / active.length;
+    return { peak, avg };
+  }, [data?.charts.today_hourly_sales.points]);
+
+  const last7Stats = useMemo(() => {
+    const pts = data?.charts.last_7_days_sales.points || [];
+    const active = pts.filter((p) => p.orders_count > 0);
+    if (!active.length) return { peakDate: null as string | null, peakLabel: null as string | null, total: 0, avg: 0 };
+    const peak = active.reduce((best, cur) => (cur.revenue > best.revenue ? cur : best), active[0]);
+    const total = pts.reduce((s, p) => s + p.revenue, 0);
+    const avg = total / pts.length;
+    return { peakDate: peak.date, peakLabel: peak.short_label, total, avg };
+  }, [data?.charts.last_7_days_sales.points]);
+
+  const sortedTopItems = useMemo(() => {
+    const items = data?.charts.top_5_items.items || [];
+    if (topItemsMetric === "revenue") {
+      return [...items].sort((a, b) => b.revenue - a.revenue);
+    }
+    return items;
+  }, [data?.charts.top_5_items.items, topItemsMetric]);
+
   return (
     <OwnerLayout
       title="Owner Dashboard"
@@ -171,7 +203,7 @@ export const OwnerDashboardPage: React.FC = () => {
               <div key={i} className="h-24 rounded-2xl bg-white border border-slate-200" />
             ))}
           </div>
-          <div className="h-56 rounded-2xl bg-white border border-slate-200" />
+          <div className="h-60 rounded-2xl bg-white border border-slate-200" />
         </div>
       ) : error ? (
         <div className="rounded-2xl border border-red-200 bg-white p-6 text-center shadow-sm">
@@ -380,7 +412,7 @@ export const OwnerDashboardPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Least Selling Food Item (strictly when sufficient data exists) */}
+              {/* Least Selling Food Item */}
               <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-3.5 sm:p-4 flex flex-col justify-between gap-2 shadow-sm">
                 <span className="text-[11px] sm:text-xs font-bold text-slate-500">Least Selling Food Item</span>
                 <div className="min-w-0">
@@ -422,7 +454,7 @@ export const OwnerDashboardPage: React.FC = () => {
                 icon={<CheckCircle2 className="h-4 w-4 text-emerald-600" />}
               />
 
-              {/* Failed Payments — strictly separated from revenue */}
+              {/* Failed Payments */}
               <MetricCard
                 label="Failed Payments"
                 value={formatCount(data.business_overview.failed_payments.count)}
@@ -438,176 +470,311 @@ export const OwnerDashboardPage: React.FC = () => {
             </div>
           </section>
 
-          {/* C. Simple Visual Analytics */}
+          {/* C. Upgraded Visual Analytics */}
           <section aria-labelledby="visual-analytics-heading" className="space-y-4">
             <h2 id="visual-analytics-heading" className="text-sm sm:text-base font-extrabold text-[#380106]">
               Simple Visual Analytics
             </h2>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {/* Today's Hourly Sales */}
+              {/* 1. Today's Hourly Sales — Upgraded Executive Gradient Area Chart */}
               <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm">
-                <div className="mb-3 flex items-center justify-between gap-2">
+                <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-extrabold text-slate-900">Today&apos;s Hourly Sales</h3>
-                    <p className="text-[11px] text-slate-500">Verified sales by hour (IST)</p>
+                    <p className="text-[11px] text-slate-500">Verified sales curve by hour (IST)</p>
                   </div>
+                  {hourlyStats.peak && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-[#76010d]/20 bg-[#fdf8f0] px-2.5 py-1 text-[11px] font-bold text-[#76010d]">
+                      Peak {hourlyStats.peak.label}: {formatINR(hourlyStats.peak.revenue, sym)}
+                    </span>
+                  )}
                 </div>
+
                 {data.charts.today_hourly_sales.has_data ? (
-                  <div className="h-[210px] w-full min-w-0">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart
-                        data={data.charts.today_hourly_sales.points}
-                        margin={{ top: 8, right: 8, left: -12, bottom: 0 }}
-                      >
-                        <defs>
-                          <linearGradient id="ownerHourlyGrad" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#76010d" stopOpacity={0.28} />
-                            <stop offset="95%" stopColor="#76010d" stopOpacity={0.02} />
-                          </linearGradient>
-                        </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                        <XAxis
-                          dataKey="short_label"
-                          tick={{ fontSize: 11, fill: "#64748b" }}
-                          tickLine={false}
-                          axisLine={false}
-                          interval="preserveStartEnd"
-                        />
-                        <YAxis
-                          tick={{ fontSize: 11, fill: "#64748b" }}
-                          tickLine={false}
-                          axisLine={false}
-                          tickFormatter={(v: number) => formatCompactINR(v, sym)}
-                          width={52}
-                        />
-                        <Tooltip
-                          formatter={(value: number) => [formatINR(value, sym), "Sales"]}
-                          labelFormatter={(_, payload) =>
-                            payload?.[0]?.payload?.label
-                              ? `${payload[0].payload.label} • ${payload[0].payload.orders_count} orders`
-                              : ""
-                          }
-                          contentStyle={{
-                            borderRadius: "12px",
-                            border: "1px solid #e2e8f0",
-                            fontSize: "12px",
-                          }}
-                        />
-                        <Area
-                          type="monotone"
-                          dataKey="revenue"
-                          stroke="#76010d"
-                          strokeWidth={2.25}
-                          fill="url(#ownerHourlyGrad)"
-                          isAnimationActive={false}
-                        />
-                      </AreaChart>
-                    </ResponsiveContainer>
-                  </div>
+                  <>
+                    <div className="h-[225px] w-full min-w-0">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart
+                          data={data.charts.today_hourly_sales.points}
+                          margin={{ top: 12, right: 10, left: -10, bottom: 2 }}
+                        >
+                          <defs>
+                            <linearGradient id="ownerHourlyGradV2" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#76010d" stopOpacity={0.34} />
+                              <stop offset="55%" stopColor="#b83240" stopOpacity={0.12} />
+                              <stop offset="100%" stopColor="#76010d" stopOpacity={0.01} />
+                            </linearGradient>
+                          </defs>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" strokeOpacity={0.7} vertical={false} />
+                          <XAxis
+                            dataKey="short_label"
+                            tick={{ fontSize: 11, fill: "#64748b", fontWeight: 600 }}
+                            tickLine={false}
+                            axisLine={{ stroke: "#e2e8f0" }}
+                            interval="preserveStartEnd"
+                          />
+                          <YAxis
+                            tick={{ fontSize: 11, fill: "#64748b", fontWeight: 600 }}
+                            tickLine={false}
+                            axisLine={false}
+                            tickFormatter={(v: number) => formatCompactINR(v, sym)}
+                            width={52}
+                          />
+                          {hourlyStats.avg > 0 && (
+                            <ReferenceLine
+                              y={hourlyStats.avg}
+                              stroke="#d97706"
+                              strokeDasharray="4 4"
+                              strokeWidth={1.5}
+                            />
+                          )}
+                          <Tooltip
+                            cursor={{ stroke: "#76010d", strokeWidth: 1, strokeDasharray: "3 3" }}
+                            content={({ active, payload }) => {
+                              if (!active || !payload?.length) return null;
+                              const pt = payload[0].payload;
+                              return (
+                                <OwnerChartTooltipCard
+                                  title={pt.label}
+                                  subtitle="Today (IST)"
+                                  rows={[
+                                    { label: "Sales", value: formatINR(pt.revenue, sym), color: "#76010d" },
+                                    { label: "Paid Orders", value: formatCount(pt.orders_count), color: "#059669" },
+                                  ]}
+                                />
+                              );
+                            }}
+                          />
+                          <Area
+                            type="monotone"
+                            dataKey="revenue"
+                            stroke="#76010d"
+                            strokeWidth={2.75}
+                            fill="url(#ownerHourlyGradV2)"
+                            dot={{ r: 3, fill: "#ffffff", stroke: "#76010d", strokeWidth: 2 }}
+                            activeDot={{ r: 5.5, fill: "#76010d", stroke: "#fdedce", strokeWidth: 3 }}
+                            isAnimationActive={false}
+                          />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div className="mt-2 pt-2 border-t border-slate-100">
+                      <ChartLegendInline
+                        items={[
+                          { label: "Hourly Sales", color: "#76010d" },
+                          ...(hourlyStats.avg > 0
+                            ? [{ label: `Active Avg (${formatINR(hourlyStats.avg, sym)})`, color: "#d97706", dashed: true }]
+                            : []),
+                        ]}
+                      />
+                    </div>
+                  </>
                 ) : (
                   <ChartEmptyState message="No hourly sales recorded today yet" />
                 )}
               </div>
 
-              {/* Last 7 Days Sales */}
+              {/* 2. Last 7 Days Sales — Upgraded Peak-Highlighted Rounded Bar Chart */}
               <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm">
-                <div className="mb-3 flex items-center justify-between gap-2">
+                <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-extrabold text-slate-900">Last 7 Days Sales</h3>
-                    <p className="text-[11px] text-slate-500">Daily verified cafeteria revenue</p>
+                    <p className="text-[11px] text-slate-500">Daily verified revenue with peak day highlighted</p>
                   </div>
+                  {data.charts.last_7_days_sales.has_data && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700">
+                      7d Total: {formatINR(last7Stats.total, sym)}
+                    </span>
+                  )}
                 </div>
+
                 {data.charts.last_7_days_sales.has_data ? (
-                  <div className="h-[210px] w-full min-w-0">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={data.charts.last_7_days_sales.points}
-                        margin={{ top: 8, right: 8, left: -12, bottom: 0 }}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
-                        <XAxis
-                          dataKey="short_label"
-                          tick={{ fontSize: 11, fill: "#64748b" }}
-                          tickLine={false}
-                          axisLine={false}
-                        />
-                        <YAxis
-                          tick={{ fontSize: 11, fill: "#64748b" }}
-                          tickLine={false}
-                          axisLine={false}
-                          tickFormatter={(v: number) => formatCompactINR(v, sym)}
-                          width={52}
-                        />
-                        <Tooltip
-                          formatter={(value: number) => [formatINR(value, sym), "Revenue"]}
-                          labelFormatter={(_, payload) =>
-                            payload?.[0]?.payload?.label
-                              ? `${payload[0].payload.label} • ${payload[0].payload.orders_count} orders`
-                              : ""
-                          }
-                          contentStyle={{
-                            borderRadius: "12px",
-                            border: "1px solid #e2e8f0",
-                            fontSize: "12px",
-                          }}
-                        />
-                        <Bar
-                          dataKey="revenue"
-                          fill="#76010d"
-                          radius={[6, 6, 0, 0]}
-                          maxBarSize={36}
-                          isAnimationActive={false}
-                        />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
+                  <>
+                    <div className="h-[225px] w-full min-w-0">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={data.charts.last_7_days_sales.points}
+                          margin={{ top: 20, right: 8, left: -10, bottom: 2 }}
+                          barCategoryGap="24%"
+                        >
+                          <defs>
+                            <linearGradient id="ownerPeakBarGrad" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#76010d" />
+                              <stop offset="100%" stopColor="#380106" />
+                            </linearGradient>
+                            <linearGradient id="ownerStdBarGrad" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#b84a56" />
+                              <stop offset="100%" stopColor="#8d2430" />
+                            </linearGradient>
+                          </defs>
+                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" strokeOpacity={0.7} vertical={false} />
+                          <XAxis
+                            dataKey="short_label"
+                            tick={{ fontSize: 11, fill: "#64748b", fontWeight: 600 }}
+                            tickLine={false}
+                            axisLine={{ stroke: "#e2e8f0" }}
+                          />
+                          <YAxis
+                            tick={{ fontSize: 11, fill: "#64748b", fontWeight: 600 }}
+                            tickLine={false}
+                            axisLine={false}
+                            tickFormatter={(v: number) => formatCompactINR(v, sym)}
+                            width={52}
+                          />
+                          {last7Stats.avg > 0 && (
+                            <ReferenceLine
+                              y={last7Stats.avg}
+                              stroke="#d97706"
+                              strokeDasharray="4 4"
+                              strokeWidth={1.5}
+                            />
+                          )}
+                          <Tooltip
+                            cursor={{ fill: "#fdf8f0", opacity: 0.7 }}
+                            content={({ active, payload }) => {
+                              if (!active || !payload?.length) return null;
+                              const pt = payload[0].payload;
+                              const isPeak = pt.date === last7Stats.peakDate;
+                              return (
+                                <OwnerChartTooltipCard
+                                  title={pt.label}
+                                  subtitle={isPeak ? "Peak Sales Day (Last 7 Days)" : "Verified Daily Sales"}
+                                  rows={[
+                                    { label: "Revenue", value: formatINR(pt.revenue, sym), color: isPeak ? "#76010d" : "#b84a56" },
+                                    { label: "Paid Orders", value: formatCount(pt.orders_count), color: "#059669" },
+                                  ]}
+                                />
+                              );
+                            }}
+                          />
+                          <Bar dataKey="revenue" radius={[8, 8, 2, 2]} maxBarSize={38} isAnimationActive={false}>
+                            {data.charts.last_7_days_sales.points.map((entry) => (
+                              <Cell
+                                key={entry.date}
+                                fill={
+                                  entry.orders_count === 0
+                                    ? "#e2e8f0"
+                                    : entry.date === last7Stats.peakDate
+                                    ? "url(#ownerPeakBarGrad)"
+                                    : "url(#ownerStdBarGrad)"
+                                }
+                              />
+                            ))}
+                            <LabelList
+                              dataKey="revenue"
+                              position="top"
+                              formatter={(v: number) => (v > 0 ? formatCompactINR(v, sym) : "")}
+                              style={{ fontSize: 10, fontWeight: 700, fill: "#380106" }}
+                            />
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                    <div className="mt-2 pt-2 border-t border-slate-100">
+                      <ChartLegendInline
+                        items={[
+                          { label: `Peak Day (${last7Stats.peakLabel || "—"})`, color: "#76010d" },
+                          { label: "Other Active Days", color: "#b84a56" },
+                          { label: `7d Avg (${formatINR(last7Stats.avg, sym)})`, color: "#d97706", dashed: true },
+                        ]}
+                      />
+                    </div>
+                  </>
                 ) : (
                   <ChartEmptyState message="No sales recorded in the last 7 days" />
                 )}
               </div>
             </div>
 
-            {/* Top 5 Selling Food Items — Clean Mobile-Friendly Ranked Bars */}
+            {/* 3. Top 5 Selling Food Items — Upgraded Interactive Ranked Chart */}
             <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-extrabold text-slate-900">Top 5 Selling Food Items</h3>
                   <p className="text-[11px] text-slate-500">
-                    Ranked by units sold ({data.charts.top_5_items.period_label})
+                    Performance ranking ({data.charts.top_5_items.period_label})
                   </p>
                 </div>
+                {data.charts.top_5_items.has_data && (
+                  <div className="flex rounded-xl bg-slate-100 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setTopItemsMetric("quantity")}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                        topItemsMetric === "quantity" ? "bg-white text-[#76010d] shadow-sm" : "text-slate-600"
+                      }`}
+                    >
+                      By Qty
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTopItemsMetric("revenue")}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                        topItemsMetric === "revenue" ? "bg-white text-[#76010d] shadow-sm" : "text-slate-600"
+                      }`}
+                    >
+                      By Revenue
+                    </button>
+                  </div>
+                )}
               </div>
 
               {data.charts.top_5_items.has_data ? (
                 <div className="space-y-3">
-                  {data.charts.top_5_items.items.map((item, idx) => {
-                    const maxQty = data.charts.top_5_items.items[0]?.quantity_sold || 1;
-                    const pct = Math.max(8, Math.round((item.quantity_sold / maxQty) * 100));
+                  {sortedTopItems.map((item, idx) => {
+                    const maxVal =
+                      topItemsMetric === "revenue"
+                        ? sortedTopItems[0]?.revenue || 1
+                        : sortedTopItems[0]?.quantity_sold || 1;
+                    const curVal = topItemsMetric === "revenue" ? item.revenue : item.quantity_sold;
+                    const pct = Math.max(8, Math.round((curVal / maxVal) * 100));
+                    const isLeader = idx === 0;
                     return (
-                      <div key={item.item_name} className="space-y-1.5">
+                      <div
+                        key={item.item_name}
+                        className={`rounded-xl border p-3 transition ${
+                          isLeader ? "border-[#76010d]/25 bg-[#fdf8f0]/80" : "border-slate-100 bg-slate-50/50"
+                        }`}
+                      >
                         <div className="flex items-center justify-between gap-2 text-xs sm:text-sm">
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#fdf8f0] border border-[#76010d]/20 text-[11px] font-extrabold text-[#76010d]">
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[11px] font-extrabold ${
+                                isLeader
+                                  ? "bg-[#76010d] text-white shadow-sm"
+                                  : "bg-white border border-slate-200 text-slate-700"
+                              }`}
+                            >
                               #{idx + 1}
                             </span>
                             <div className="min-w-0">
-                              <div className="truncate font-bold text-slate-900">{item.item_name}</div>
-                              <div className="truncate text-[11px] text-slate-500">{item.category_name}</div>
+                              <div className="truncate font-extrabold text-slate-900">{item.item_name}</div>
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                                <span className="truncate">{item.category_name}</span>
+                                <span>•</span>
+                                <span className="font-semibold text-[#76010d]">
+                                  {item.revenue_share_percent}% share
+                                </span>
+                              </div>
                             </div>
                           </div>
                           <div className="shrink-0 text-right">
                             <div className="font-extrabold text-slate-900">
                               {formatINR(item.revenue, sym)}
                             </div>
-                            <div className="text-[11px] font-semibold text-slate-500">
+                            <div className="text-[11px] font-bold text-emerald-700">
                               {formatCount(item.quantity_sold)} sold
                             </div>
                           </div>
                         </div>
-                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+                        <div className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-slate-200/80">
                           <div
-                            className="h-full rounded-full bg-gradient-to-r from-[#380106] to-[#76010d]"
+                            className={`h-full rounded-full ${
+                              isLeader
+                                ? "bg-gradient-to-r from-[#380106] via-[#76010d] to-[#b83240]"
+                                : "bg-gradient-to-r from-[#76010d]/85 to-[#c25964]"
+                            }`}
                             style={{ width: `${pct}%` }}
                           />
                         </div>

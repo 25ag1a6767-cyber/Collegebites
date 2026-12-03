@@ -86,7 +86,7 @@ const queryClient = new QueryClient({
 const RequireOwner: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const user = useAppStore((s) => s.user);
   if (!user) {
-    return <Navigate to="/owner/login" replace />;
+    return <Navigate to="/login" replace />;
   }
   const roles = user.roles || [];
   const isOwner = roles.includes("COLLEGE_OWNER") && roles.length === 1;
