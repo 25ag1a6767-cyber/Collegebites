@@ -7,16 +7,19 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.cache import NS_QUEUE, cache_manager
+from app.core.cache import NS_QUEUE, cache_manager, invalidate_board_and_queue
+from app.core.security import sha256_hex, verify_signed_kitchen_qr_token_format, verify_signed_qr_token_format
 from app.core.time_utils import now_college
 from app.models.auth import StaffProfile, User
-from app.models.college import Kitchen, KitchenStation
+from app.models.college import Canteen, Counter, Kitchen, KitchenStation
 from app.models.engagement import Notification
 from app.models.inventory import InventoryItem, StockBatch, StockMovement
 from app.models.menu import FoodItem, Ingredient
 from app.models.order import Order, OrderAssignment, OrderItem, OrderStatusHistory
+from app.models.payment import OrderQRCode, PickupToken, QRVerificationEvent
 from app.schemas.operations import DelayReportRequest, ItemUnavailableRequest
 from app.schemas.order import OrderOut
+from app.services import security_service
 from app.services.audit_service import record_audit_log
 from app.services.inventory_service import refresh_food_item_ingredient_sufficiency
 from app.services.notification_service import notify_customer_order_event
@@ -35,19 +38,19 @@ def _current_service_window_start_utc() -> datetime:
 
 def list_kitchen_orders(
     db: Session,
-    canteen_id: UUID,
+    canteen_id: Optional[UUID] = None,
     status_filter: Optional[str] = None,
     kitchen_id: Optional[UUID] = None,
     station_id: Optional[UUID] = None,
     include_stale: bool = False,
-    limit: int = 80,
+    limit: int = 100,
     offset: int = 0,
 ) -> list[OrderOut]:
-    bounded_limit = max(1, min(int(limit or 80), 300))
+    bounded_limit = max(1, min(int(limit or 100), 300))
     bounded_offset = max(0, int(offset or 0))
-    cache_ns = f"{NS_QUEUE}:{canteen_id}"
+    cache_ns = f"{NS_QUEUE}:{canteen_id}" if canteen_id else NS_QUEUE
     cache_key = (
-        f"korders:{status_filter or 'active'}:{kitchen_id or 'all'}:"
+        f"korders:{canteen_id or 'all'}:{status_filter or 'active'}:{kitchen_id or 'all'}:"
         f"{station_id or 'all'}:{int(bool(include_stale))}:{bounded_offset}:{bounded_limit}"
     )
     hit, cached = cache_manager.get_json(cache_ns, cache_key, l1_ttl=1.5)
@@ -57,9 +60,11 @@ def list_kitchen_orders(
     stmt = (
         select(Order)
         .options(selectinload(Order.items).selectinload(OrderItem.customizations), selectinload(Order.status_history))
-        .where(Order.canteen_id == canteen_id)
-        .order_by(Order.is_priority.desc(), Order.created_at.asc())
+        .where(Order.payment_status == "CONFIRMED")
+        .order_by(Order.is_delayed.desc(), Order.is_priority.desc(), Order.confirmed_at.asc(), Order.created_at.asc())
     )
+    if canteen_id is not None:
+        stmt = stmt.where(Order.canteen_id == canteen_id)
     if not include_stale:
         stmt = stmt.where(Order.created_at >= _current_service_window_start_utc())
     if kitchen_id:
@@ -72,9 +77,306 @@ def list_kitchen_orders(
         stmt = stmt.where(Order.status.in_(KITCHEN_ACTIVE_STATUSES))
     stmt = stmt.offset(bounded_offset).limit(bounded_limit)
     orders = db.scalars(stmt).all()
-    result = serialize_orders_batch(db, list(orders))
+    result = serialize_orders_batch(db, list(orders), include_kitchen_qr=True)
     cache_manager.set_json(cache_ns, cache_key, [r.model_dump(mode="json") for r in result], ttl_seconds=3, l1_ttl=1.5)
     return result
+
+
+def _extract_kitchen_qr_token(raw_payload: str) -> str:
+    txt = (raw_payload or "").strip()
+    if "#kitchen_token=" in txt:
+        return txt.split("#kitchen_token=", 1)[1].split("&", 1)[0].strip()
+    if "#token=" in txt:
+        return txt.split("#token=", 1)[1].split("&", 1)[0].strip()
+    if "token=" in txt:
+        return txt.split("token=", 1)[1].split("&", 1)[0].strip()
+    return txt
+
+
+def scan_kitchen_qr_mark_ready(
+    db: Session,
+    *,
+    qr_payload: str,
+    staff_user_id: UUID,
+    scoped_canteen_id: Optional[UUID] = None,
+) -> dict:
+    """
+    Validate a separate Kitchen completion QR (CBK.<raw>.<hmac>) and transition an active
+    paid order directly to READY exactly once. Never expires due to the 30-minute prep timer.
+    """
+    raw_token = _extract_kitchen_qr_token(qr_payload)
+    masked = (raw_token[:12] + "...") if raw_token and len(raw_token) > 12 else raw_token
+
+    def _log_scan(
+        *,
+        order: Optional[Order],
+        token_row: Optional[PickupToken],
+        result_code: str,
+        is_valid: bool,
+        details: str,
+    ) -> None:
+        db.add(
+            QRVerificationEvent(
+                order_id=order.id if order else None,
+                pickup_token_id=token_row.id if token_row else None,
+                staff_user_id=staff_user_id,
+                canteen_id=order.canteen_id if order else scoped_canteen_id,
+                counter_id=order.counter_id if order else None,
+                verification_method="kitchen_qr_scan",
+                presented_code_masked=masked,
+                result_code=result_code,
+                is_valid=is_valid,
+                details=details,
+            )
+        )
+        if not is_valid and result_code == "INVALID_KITCHEN_QR":
+            security_service.record_qr_fraud_if_applicable(
+                db,
+                order=order,
+                canteen_id=order.canteen_id if order else scoped_canteen_id,
+                staff_user_id=staff_user_id,
+                method="qr_scan",
+                presented=raw_token,
+                result_code="INVALID_QR",
+            )
+
+    if verify_signed_qr_token_format(raw_token):
+        _log_scan(
+            order=None,
+            token_row=None,
+            result_code="WRONG_QR_TYPE",
+            is_valid=False,
+            details="Customer pickup QR scanned at kitchen station instead of Kitchen QR",
+        )
+        db.commit()
+        return {
+            "valid": False,
+            "already_ready": False,
+            "result_code": "WRONG_QR_TYPE",
+            "message": "This is a Customer Pickup QR. Scan the Kitchen QR (CBK) to confirm food is READY.",
+            "order": None,
+        }
+
+    if not verify_signed_kitchen_qr_token_format(raw_token):
+        _log_scan(
+            order=None,
+            token_row=None,
+            result_code="INVALID_KITCHEN_QR",
+            is_valid=False,
+            details="Kitchen QR cryptographic signature failed",
+        )
+        db.commit()
+        return {
+            "valid": False,
+            "already_ready": False,
+            "result_code": "INVALID_KITCHEN_QR",
+            "message": "Invalid or tampered Kitchen QR credential.",
+            "order": None,
+        }
+
+    token_hash = sha256_hex(raw_token)
+    qr_rec = db.scalar(
+        select(OrderQRCode).where(OrderQRCode.kitchen_qr_token_hash == token_hash).with_for_update()
+    )
+    if not qr_rec:
+        _log_scan(
+            order=None,
+            token_row=None,
+            result_code="INVALID_KITCHEN_QR",
+            is_valid=False,
+            details="Kitchen QR hash not found",
+        )
+        db.commit()
+        return {
+            "valid": False,
+            "already_ready": False,
+            "result_code": "INVALID_KITCHEN_QR",
+            "message": "Kitchen QR credential not recognized.",
+            "order": None,
+        }
+
+    order = db.scalar(
+        select(Order)
+        .options(selectinload(Order.items).selectinload(OrderItem.customizations), selectinload(Order.status_history))
+        .where(Order.id == qr_rec.order_id)
+        .with_for_update()
+    )
+    token_row = db.get(PickupToken, qr_rec.pickup_token_id) if qr_rec.pickup_token_id else None
+    if not order:
+        _log_scan(
+            order=None,
+            token_row=token_row,
+            result_code="ORDER_NOT_FOUND",
+            is_valid=False,
+            details="Order missing for Kitchen QR",
+        )
+        db.commit()
+        return {
+            "valid": False,
+            "already_ready": False,
+            "result_code": "ORDER_NOT_FOUND",
+            "message": "Order not found.",
+            "order": None,
+        }
+
+    if scoped_canteen_id and order.canteen_id != scoped_canteen_id:
+        _log_scan(
+            order=order,
+            token_row=token_row,
+            result_code="WRONG_CANTEEN",
+            is_valid=False,
+            details="Staff user not authorized for this order's canteen",
+        )
+        db.commit()
+        raise HTTPException(status_code=403, detail="Staff user is not authorized for this canteen")
+
+    if qr_rec.revoked_at is not None or order.status in ("CANCELLED", "REJECTED"):
+        _log_scan(
+            order=order,
+            token_row=token_row,
+            result_code="CANCELLED_OR_REVOKED",
+            is_valid=False,
+            details=f"Order is {order.status}; Kitchen QR revoked",
+        )
+        db.commit()
+        return {
+            "valid": False,
+            "already_ready": False,
+            "result_code": "CANCELLED_OR_REVOKED",
+            "message": f"Order {order.order_number} was {order.status.lower()}; Kitchen QR is invalid.",
+            "order": serialize_order(db, order, include_kitchen_qr=True, evaluate_sla=False),
+        }
+
+    if order.payment_status != "CONFIRMED":
+        _log_scan(
+            order=order,
+            token_row=token_row,
+            result_code="PAYMENT_NOT_CONFIRMED",
+            is_valid=False,
+            details="Unpaid order cannot be marked READY",
+        )
+        db.commit()
+        return {
+            "valid": False,
+            "already_ready": False,
+            "result_code": "PAYMENT_NOT_CONFIRMED",
+            "message": "Order payment is not confirmed.",
+            "order": serialize_order(db, order, include_kitchen_qr=True, evaluate_sla=False),
+        }
+
+    if order.status == "COMPLETED":
+        _log_scan(
+            order=order,
+            token_row=token_row,
+            result_code="ALREADY_COLLECTED",
+            is_valid=False,
+            details="Order already collected; Kitchen QR permanently invalidated",
+        )
+        db.commit()
+        return {
+            "valid": False,
+            "already_ready": True,
+            "result_code": "ALREADY_COLLECTED",
+            "message": f"Order {order.order_number} has already been collected.",
+            "order": serialize_order(db, order, include_kitchen_qr=True, evaluate_sla=False),
+        }
+
+    if order.status == "READY" or qr_rec.kitchen_qr_used_at is not None:
+        _log_scan(
+            order=order,
+            token_row=token_row,
+            result_code="ALREADY_READY",
+            is_valid=False,
+            details="Duplicate Kitchen QR scan ignored (order already READY)",
+        )
+        db.commit()
+        return {
+            "valid": False,
+            "already_ready": True,
+            "result_code": "ALREADY_READY",
+            "message": f"Token {token_row.token_code if token_row else order.order_number} is already READY. Duplicate scan ignored.",
+            "order": serialize_order(db, order, include_kitchen_qr=True, evaluate_sla=False),
+        }
+
+    # Valid Kitchen QR scan -> transition directly to READY (works even if DELAYED past 30m!)
+    now = datetime.now(timezone.utc)
+    for item in order.items:
+        item.prep_status = "READY"
+    transition_order_status(
+        db,
+        order,
+        "READY",
+        actor_user_id=staff_user_id,
+        reason="Kitchen QR scanned — food prepared and READY for pickup",
+        metadata={
+            "event": "kitchen_qr_ready",
+            "was_delayed": bool(order.is_delayed),
+            "scanner_user_id": str(staff_user_id),
+        },
+    )
+    qr_rec.kitchen_qr_used_at = now
+    qr_rec.kitchen_qr_scanned_by_user_id = staff_user_id
+
+    _log_scan(
+        order=order,
+        token_row=token_row,
+        result_code="MARKED_READY",
+        is_valid=True,
+        details="Kitchen QR validated; order marked READY for pickup",
+    )
+
+    try:
+        from app.services.notification_service import notify_order_ready
+
+        notify_order_ready(db, order)
+    except Exception:
+        pass
+
+    try:
+        from app.services.queue_service import finalize_queue_estimate_for_order
+
+        finalize_queue_estimate_for_order(db, order)
+    except Exception:
+        pass
+
+    record_audit_log(
+        db,
+        action="kitchen.qr_ready",
+        entity_type="order",
+        entity_id=order.order_number,
+        actor_user_id=staff_user_id,
+        details={
+            "pickup_token": token_row.token_code if token_row else None,
+            "was_delayed": bool(order.is_delayed),
+        },
+    )
+    db.commit()
+    invalidate_board_and_queue(order.canteen_id)
+    db.expire_all()
+    loaded = db.scalar(
+        select(Order)
+        .options(selectinload(Order.items).selectinload(OrderItem.customizations), selectinload(Order.status_history))
+        .where(Order.id == order.id)
+    )
+    emit_order_event_sync(
+        str(order.canteen_id),
+        str(order.id),
+        "order.ready",
+        {
+            "status": "READY",
+            "pickup_token": token_row.token_code if token_row else None,
+            "counter_id": str(order.counter_id),
+        },
+    )
+    cnt = db.get(Counter, order.counter_id)
+    t_code = token_row.token_code if token_row else order.order_number
+    return {
+        "valid": True,
+        "already_ready": False,
+        "result_code": "MARKED_READY",
+        "message": f"Token {t_code} is now READY at {cnt.name if cnt else 'pickup counter'}!",
+        "order": serialize_order(db, loaded, include_kitchen_qr=True, evaluate_sla=False),
+    }
 
 
 def list_grouped_kitchen_items(
@@ -236,6 +538,7 @@ def mark_order_ready(db: Session, order_id: UUID, staff_user_id: UUID) -> OrderO
 
     record_audit_log(db, action="kitchen.order_ready", entity_type="order", entity_id=order.order_number, actor_user_id=staff_user_id)
     db.commit()
+    invalidate_board_and_queue(order.canteen_id)
     db.expire_all()
     loaded = db.scalar(
         select(Order)
@@ -290,6 +593,7 @@ def report_order_delay(db: Session, order_id: UUID, payload: DelayReportRequest,
         details={"additional_minutes": payload.additional_minutes, "reason": payload.reason},
     )
     db.commit()
+    invalidate_board_and_queue(order.canteen_id)
     db.expire_all()
     loaded = db.scalar(
         select(Order)
@@ -326,6 +630,7 @@ def toggle_order_priority(db: Session, order_id: UUID, is_priority: bool, staff_
         details={"is_priority": is_priority},
     )
     db.commit()
+    invalidate_board_and_queue(order.canteen_id)
     db.expire_all()
     loaded = db.scalar(
         select(Order)

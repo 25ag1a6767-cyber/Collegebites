@@ -71,12 +71,15 @@ def build_escpos_receipt_segments(
     paper_width: str = "80mm",
     is_reprint: bool = False,
     reprint_number: int = 0,
+    qr_override: str | None = None,
+    qr_label: str | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Build deterministic ordered ESC/POS segments from the SINGLE canonical `receipt_snapshot`.
-    Both customer and kitchen printing use this exact segmented document so branding, items,
-    totals, payment details, and the original customer QR code are 100% identical, while allowing
-    exact segment/byte-offset resumption if the thermal roll finishes mid-receipt.
+    Build deterministic ordered ESC/POS segments from the canonical `receipt_snapshot`.
+    Customer receipts embed the Customer Pickup QR (`CBQR...`); kitchen receipts pass
+    `qr_override` with the separate Kitchen Completion QR (`CBK...`) so kitchen staff scan
+    the Kitchen QR to mark READY without ever exposing Customer Pickup QR credentials.
+    Allows exact segment/byte-offset resumption if the thermal roll finishes mid-receipt.
     """
     cols = 32 if paper_width == "58mm" else 48
     sep = ("-" * cols + "\n").encode("ascii")
@@ -91,6 +94,8 @@ def build_escpos_receipt_segments(
     b0 += _line(snapshot.get("brand", "COLLEGEBITES"), cols)
     b0 += _line(snapshot.get("college_name", "ACE ENGINEERING COLLEGE").upper(), cols)
     b0 += _line(snapshot.get("canteen_name", "MAIN CANTEEN").upper(), cols)
+    if qr_override:
+        b0 += _line("*** KITCHEN PREP COPY ***", cols)
     b0 += ESC + b"E\x00"
     if snapshot.get("canteen_location"):
         b0 += _line(snapshot["canteen_location"], cols)
@@ -101,7 +106,7 @@ def build_escpos_receipt_segments(
     b0 += sep
     raw_segments.append(("header_branding", bytes(b0)))
 
-    # Segment 1: Order number, Pickup Token & Identical Customer QR Code
+    # Segment 1: Order number, Pickup Token & Role-Scoped QR Code
     b1 = bytearray()
     b1 += ESC + b"a\x00"  # Left align
     b1 += _line(f"ORDER NO: {snapshot['order_number']}  REC: {snapshot.get('receipt_number', '')}", cols)
@@ -112,7 +117,10 @@ def build_escpos_receipt_segments(
     b1 += _line(snapshot["pickup_token"], cols)
     b1 += GS + b"!\x00"
     b1 += ESC + b"E\x00"
-    b1 += _escpos_qr_command(snapshot["qr_payload"], module_size=5 if paper_width == "58mm" else 6)
+    if qr_label:
+        b1 += _line(qr_label, cols)
+    effective_qr = qr_override if qr_override else snapshot["qr_payload"]
+    b1 += _escpos_qr_command(effective_qr, module_size=5 if paper_width == "58mm" else 6)
     b1 += _line("", cols)
     b1 += sep
     raw_segments.append(("order_and_qr", bytes(b1)))
@@ -218,6 +226,8 @@ def build_escpos_receipt_bytes(
     paper_width: str = "80mm",
     is_reprint: bool = False,
     reprint_number: int = 0,
+    qr_override: str | None = None,
+    qr_label: str | None = None,
 ) -> bytes:
     """Generate complete ESC/POS thermal receipt bytes for 58mm (32 cols) or 80mm (48 cols) printers."""
     segments = build_escpos_receipt_segments(
@@ -225,6 +235,8 @@ def build_escpos_receipt_bytes(
         paper_width=paper_width,
         is_reprint=is_reprint,
         reprint_number=reprint_number,
+        qr_override=qr_override,
+        qr_label=qr_label,
     )
     return b"".join(seg["bytes"] for seg in segments)
 
@@ -373,6 +385,13 @@ def build_escpos_kot_bytes(kot: dict[str, Any], paper_width: str = "80mm") -> by
     if kot.get("notes"):
         buf += sep
         buf += _line(f"ORDER NOTE: {kot['notes']}", cols)
+    if kot.get("kitchen_qr_payload"):
+        buf += sep
+        buf += ESC + b"a\x01"
+        buf += ESC + b"E\x01"
+        buf += _line("SCAN KITCHEN QR WHEN READY", cols)
+        buf += ESC + b"E\x00"
+        buf += _escpos_qr_command(kot["kitchen_qr_payload"], module_size=5 if paper_width == "58mm" else 6)
     buf += b"\n\n\n"
     buf += GS + b"V\x00"
     return bytes(buf)

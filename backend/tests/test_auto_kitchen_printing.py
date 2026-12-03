@@ -118,9 +118,10 @@ def test_auto_kitchen_receipt_queue_identical_payload_idempotency_and_paper_resu
     k_job = kitchen_jobs[0]
     c_job = customer_jobs[0]
 
-    # 3. Kitchen print job MUST carry the EXACT SAME canonical receipt document, QR payload, and ESC/POS checksum as Customer
+    # 3. Kitchen print job shares the canonical receipt record & items while embedding the separate Kitchen QR (`CBK.`)
+    #    (Customer print job embeds the Customer Pickup QR `CBQR.`), keeping roles & QR types segregated.
     assert k_job.receipt_id == c_job.receipt_id
-    assert k_job.payload_checksum == c_job.payload_checksum
+    assert k_job.payload_checksum != c_job.payload_checksum
     assert k_job.total_segments > 3
 
     cust_receipt = client.get(f"/api/v1/tokens/receipts/{paid_order['order_number']}", headers=student["headers"]).json()
@@ -139,10 +140,15 @@ def test_auto_kitchen_receipt_queue_identical_payload_idempotency_and_paper_resu
         "qr_payload",
     ):
         assert snap[key] == cust_receipt[key]
-    escpos_res = client.get(f"/api/v1/printing/receipts/{paid_order['order_number']}/escpos", headers=manager["headers"])
+    escpos_res = client.get(
+        f"/api/v1/printing/receipts/{paid_order['order_number']}/escpos?copy_type=kitchen",
+        headers=manager["headers"],
+    )
     assert escpos_res.status_code == 200, escpos_res.text
     escpos_bytes = base64.b64decode(escpos_res.json()["escpos_base64"])
     assert len(escpos_bytes) == k_job.total_bytes
+    assert b"CBK." in escpos_bytes
+    assert b"CBQR." not in escpos_bytes
 
     # 4. Register kitchen thermal printer device and receive agent credentials
     reg_res = client.post(

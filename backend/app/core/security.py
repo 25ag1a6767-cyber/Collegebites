@@ -108,6 +108,26 @@ def verify_signed_qr_token_format(token: str) -> bool:
     return hmac.compare_digest(sig, expected)
 
 
+def generate_signed_kitchen_qr_token() -> tuple[str, str]:
+    """Generate a separate cryptographically secure HMAC-signed Kitchen completion QR token."""
+    raw = secrets.token_urlsafe(24)
+    sig = hmac_sha256_hex(settings.QR_SIGNING_SECRET, f"kitchen:{raw}")[:24]
+    token = f"CBK.{raw}.{sig}"
+    return token, sha256_hex(token)
+
+
+def verify_signed_kitchen_qr_token_format(token: str) -> bool:
+    """Verify cryptographic signature of a Kitchen completion QR token before database lookup."""
+    parts = token.strip().split(".")
+    if len(parts) != 3 or parts[0] != "CBK":
+        return False
+    raw, sig = parts[1], parts[2]
+    if not raw or not sig:
+        return False
+    expected = hmac_sha256_hex(settings.QR_SIGNING_SECRET, f"kitchen:{raw}")[:24]
+    return hmac.compare_digest(sig, expected)
+
+
 def generate_location_qr_code_slug(prefix: str = "CBLOC") -> str:
     return f"{prefix}-{secrets.token_urlsafe(9)}"
 

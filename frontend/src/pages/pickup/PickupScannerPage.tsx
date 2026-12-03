@@ -61,14 +61,21 @@ export const PickupScannerPage: React.FC = () => {
       ? new Date(boardUpdatedAt)
       : boardSyncedAt;
 
-  const [counterId, setCounterId] = useState("");
+  const isManagerOrAdmin = Boolean(
+    user?.roles?.some((r) => ["super_admin", "college_admin", "canteen_manager"].includes(r))
+  );
+  const lockedCounterId = !isManagerOrAdmin && user?.assigned_counter_id ? user.assigned_counter_id : "";
+  const [counterId, setCounterId] = useState(lockedCounterId);
+  const effectiveCounterId = lockedCounterId || counterId;
   const [manualInput, setManualInput] = useState("");
-  const [verifyMode, setVerifyMode] = useState<"qr" | "token" | "order" | "meal_plan">("token");
+  const [verifyMode, setVerifyMode] = useState<"auto" | "qr" | "token" | "order" | "meal_plan">("auto");
+  const [lastMethod, setLastMethod] = useState<"qr_scan" | "manual_token" | "order_number">("qr_scan");
   const [result, setResult] = useState<any>(null);
   const [mealPlanResult, setMealPlanResult] = useState<any>(null);
   const [cameraActive, setCameraActive] = useState(false);
   const [busy, setBusy] = useState(false);
   const scannerRef = useRef<Html5Qrcode | null>(null);
+  const scannerInputRef = useRef<HTMLInputElement | null>(null);
 
   const runMealPlanEligibilityCheck = async (rawCode: string) => {
     setBusy(true);
@@ -127,17 +134,21 @@ export const PickupScannerPage: React.FC = () => {
     }
     setBusy(true);
     setMealPlanResult(null);
+    if (payload.qr_payload) setLastMethod("qr_scan");
+    else if (payload.pickup_token) setLastMethod("manual_token");
+    else if (payload.order_number) setLastMethod("order_number");
     try {
       const res = await api.post("/pickup/verify", {
         ...payload,
         canteen_id: activeCanteenId || null,
-        counter_id: counterId || null,
+        counter_id: effectiveCounterId || null,
       });
       setResult(res.data);
     } catch (err) {
       pushToast(getApiError(err, "Verification error"), "error");
     } finally {
       setBusy(false);
+      setTimeout(() => scannerInputRef.current?.focus(), 60);
     }
   };
 
@@ -197,11 +208,30 @@ export const PickupScannerPage: React.FC = () => {
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualInput.trim()) return;
-    if (verifyMode === "meal_plan") void runMealPlanEligibilityCheck(manualInput.trim());
-    else if (verifyMode === "qr") void runVerification({ qr_payload: manualInput.trim() });
-    else if (verifyMode === "token") void runVerification({ pickup_token: manualInput.trim() });
-    else void runVerification({ order_number: manualInput.trim() });
+    const raw = manualInput.trim();
+    if (!raw) return;
+    setManualInput("");
+    if (verifyMode === "meal_plan") {
+      void runMealPlanEligibilityCheck(raw);
+    } else if (verifyMode === "qr") {
+      void runVerification({ qr_payload: raw });
+    } else if (verifyMode === "token") {
+      void runVerification({ pickup_token: raw });
+    } else if (verifyMode === "order") {
+      void runVerification({ order_number: raw });
+    } else {
+      // Auto USB HID QR / Token detection
+      const upper = raw.toUpperCase();
+      if (upper.startsWith("COLLEGEBITES:MEALPLAN:") || upper.startsWith("CBMP-") || upper.startsWith("MPS-")) {
+        void runMealPlanEligibilityCheck(raw);
+      } else if (raw.startsWith("CBQR.") || raw.startsWith("CBK.") || raw.includes("#token=") || raw.includes("token=")) {
+        void runVerification({ qr_payload: raw });
+      } else if (upper.startsWith("CB-")) {
+        void runVerification({ order_number: raw });
+      } else {
+        void runVerification({ pickup_token: raw });
+      }
+    }
   };
 
   const confirmHandover = async () => {
@@ -210,16 +240,24 @@ export const PickupScannerPage: React.FC = () => {
     try {
       await api.post("/pickup/handover", {
         order_id: result.order_id,
-        counter_id: counterId || result.counter_id || null,
-        verification_method: verifyMode === "qr" ? "qr_scan" : verifyMode === "token" ? "manual_token" : "order_number",
+        counter_id: effectiveCounterId || result.counter_id || null,
+        verification_method: lastMethod,
       });
-      pushToast(`Handover confirmed for Token ${result.pickup_token}!`, "success");
-      setResult({ ...result, can_handover: false, order_status: "COMPLETED", result_code: "COMPLETED", message: "Food handed over and order marked COMPLETED." });
+      pushToast(`Handover confirmed! Token ${result.pickup_token} marked COLLECTED.`, "success");
+      setResult({
+        ...result,
+        can_handover: false,
+        order_status: "COLLECTED",
+        result_code: "COLLECTED",
+        message: "Food handed over and order marked COLLECTED. Ready for next scan.",
+      });
       refetchBoard();
+      qc.invalidateQueries({ queryKey: ["public-pickup-board"] });
     } catch (err) {
       pushToast(getApiError(err, "Handover failed"), "error");
     } finally {
       setBusy(false);
+      setTimeout(() => scannerInputRef.current?.focus(), 60);
     }
   };
 
@@ -254,14 +292,15 @@ export const PickupScannerPage: React.FC = () => {
             ))}
           </Select>
           <Select
-            value={counterId}
+            value={effectiveCounterId}
+            disabled={Boolean(lockedCounterId)}
             onChange={(e) => setCounterId(e.target.value)}
-            className="w-44 bg-slate-800 border-slate-700 text-white"
+            className="w-48 bg-slate-800 border-slate-700 text-white"
           >
-            <option value="">Any Counter</option>
+            {!lockedCounterId && <option value="">Any Counter (Manager)</option>}
             {canteenDetail?.counters?.map((cnt) => (
               <option key={cnt.id} value={cnt.id}>
-                {cnt.name}
+                {cnt.name} {lockedCounterId === cnt.id ? "(Locked)" : ""}
               </option>
             ))}
           </Select>
@@ -286,19 +325,20 @@ export const PickupScannerPage: React.FC = () => {
           {cameraActive && <div id="cb-qr-reader" className="overflow-hidden rounded-xl border border-slate-300" />}
 
           <form onSubmit={handleManualSubmit} className="space-y-3 border-t border-slate-100 pt-3">
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               {[
-                { k: "token", l: "Pickup Token" },
-                { k: "qr", l: "QR Payload" },
+                { k: "auto", l: "USB QR / Auto" },
+                { k: "qr", l: "Pickup QR" },
+                { k: "token", l: "Token" },
                 { k: "order", l: "Order No" },
-                { k: "meal_plan", l: "Meal Plan Pass" },
+                { k: "meal_plan", l: "Meal Plan" },
               ].map((m) => (
                 <button
                   key={m.k}
                   type="button"
                   onClick={() => setVerifyMode(m.k as any)}
-                  className={`flex-1 rounded-lg py-1.5 text-xs font-bold ${
-                    verifyMode === m.k ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-600"
+                  className={`flex-1 rounded-lg py-1.5 px-2 text-xs font-bold ${
+                    verifyMode === m.k ? "bg-[#380106] text-white" : "bg-slate-100 text-slate-600"
                   }`}
                 >
                   {m.l}
@@ -306,20 +346,25 @@ export const PickupScannerPage: React.FC = () => {
               ))}
             </div>
             <Input
+              ref={scannerInputRef}
+              autoFocus
               value={manualInput}
               onChange={(e) => setManualInput(e.target.value)}
               placeholder={
-                verifyMode === "token"
+                verifyMode === "auto"
+                  ? "Focus here for USB QR Scanner (CBQR..., Token A001, Order CB-...)"
+                  : verifyMode === "token"
                   ? "e.g. A001"
                   : verifyMode === "order"
                   ? "e.g. CB-20261121-000001"
                   : verifyMode === "meal_plan"
                   ? "e.g. CBMP-1A2B3C4D or scan Meal Plan QR"
-                  : "Paste QR URL or CBQR...."
+                  : "Paste Customer Pickup QR URL or CBQR...."
               }
             />
             <Button type="submit" className="w-full" disabled={busy}>
-              {verifyMode === "meal_plan" ? "Verify Student Meal Plan Pass" : "Verify Order"}
+              <QrCode className="h-4 w-4" />
+              {verifyMode === "meal_plan" ? "Verify Student Meal Plan Pass" : "Verify Customer Pickup QR / Token"}
             </Button>
           </form>
         </Card>
@@ -365,14 +410,14 @@ export const PickupScannerPage: React.FC = () => {
             <div className="space-y-4">
               <div
                 className={`flex items-start gap-3 rounded-xl border p-3.5 text-sm ${
-                  result.can_handover || result.result_code === "COMPLETED"
+                  result.can_handover || result.result_code === "COMPLETED" || result.result_code === "COLLECTED"
                     ? "border-emerald-300 bg-emerald-50 text-emerald-900"
                     : result.result_code === "ORDER_NOT_READY" || result.result_code === "WRONG_COUNTER"
                     ? "border-amber-300 bg-amber-50 text-amber-950"
                     : "border-red-300 bg-red-50 text-red-900"
                 }`}
               >
-                {result.can_handover || result.result_code === "COMPLETED" ? (
+                {result.can_handover || result.result_code === "COMPLETED" || result.result_code === "COLLECTED" ? (
                   <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
                 ) : result.result_code === "ORDER_NOT_READY" || result.result_code === "WRONG_COUNTER" ? (
                   <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600" />
@@ -428,7 +473,7 @@ export const PickupScannerPage: React.FC = () => {
 
               {result.can_handover && (
                 <Button variant="success" size="lg" className="w-full" disabled={busy} onClick={confirmHandover}>
-                  <ShieldAlert className="h-4 w-4" /> Confirm Food Handover (Mark COMPLETED)
+                  <ShieldAlert className="h-4 w-4" /> Confirm Food Handover (Mark COLLECTED)
                 </Button>
               )}
             </div>

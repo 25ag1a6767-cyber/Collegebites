@@ -40,6 +40,23 @@ _REQUIRED_PRINT_JOB_COLS = (
 )
 
 
+_REQUIRED_ORDER_COLS = (
+    "prep_deadline_at",
+    "is_delayed",
+    "delayed_at",
+    "warning_10_sent_at",
+    "warning_5_sent_at",
+    "delay_notified_at",
+)
+
+_REQUIRED_QR_COLS = (
+    "kitchen_qr_token_hash",
+    "kitchen_qr_payload_encoded",
+    "kitchen_qr_used_at",
+    "kitchen_qr_scanned_by_user_id",
+)
+
+
 def _schema_needs_sync(insp) -> bool:
     # Skip empty/uninitialized databases (those belong to `alembic upgrade head` or `Base.metadata.create_all`)
     if not insp.has_table("receipts") or not insp.has_table("receipt_print_jobs"):
@@ -50,7 +67,20 @@ def _schema_needs_sync(insp) -> bool:
     if "user_id" not in receipt_cols:
         return True
     job_cols = {c["name"] for c in insp.get_columns("receipt_print_jobs")}
-    return any(col not in job_cols for col in _REQUIRED_PRINT_JOB_COLS)
+    if any(col not in job_cols for col in _REQUIRED_PRINT_JOB_COLS):
+        return True
+    if insp.has_table("orders"):
+        order_col_info = insp.get_columns("orders")
+        order_cols = {c["name"] for c in order_col_info}
+        if any(col not in order_cols for col in _REQUIRED_ORDER_COLS):
+            return True
+        if any(c["name"] == "counter_id" and c.get("nullable") is False for c in order_col_info):
+            return True
+    if insp.has_table("order_qr_codes"):
+        qr_cols = {c["name"] for c in insp.get_columns("order_qr_codes")}
+        if any(col not in qr_cols for col in _REQUIRED_QR_COLS):
+            return True
+    return False
 
 
 def _try_alembic_upgrade(target_engine: Engine) -> bool:
@@ -166,6 +196,66 @@ def _apply_idempotent_ddl(target_engine: Engine) -> None:
                 """
             )
         )
+
+        # 3. Sync orders SLA / countdown / delay columns (migration 2a3b4c5d6e7f)
+        if insp.has_table("orders"):
+            order_cols = {c["name"] for c in insp.get_columns("orders")}
+            if dialect == "postgresql" and "counter_id" in order_cols:
+                conn.execute(text("ALTER TABLE orders ALTER COLUMN counter_id DROP NOT NULL"))
+            bool_false = "FALSE" if dialect == "postgresql" else "0"
+            order_col_defs: list[tuple[str, str]] = [
+                ("prep_deadline_at", ts_type),
+                ("is_delayed", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
+                ("delayed_at", ts_type),
+                ("warning_10_sent_at", ts_type),
+                ("warning_5_sent_at", ts_type),
+                ("delay_notified_at", ts_type),
+            ]
+            for col_name, col_def in order_col_defs:
+                if col_name not in order_cols:
+                    if dialect == "postgresql":
+                        conn.execute(text(f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE orders ADD COLUMN {col_name} {col_def}"))
+            if "status" in order_cols:
+                _ensure_indexes(
+                    conn,
+                    [
+                        "CREATE INDEX IF NOT EXISTS ix_orders_active_deadline ON orders (status, prep_deadline_at, is_delayed)",
+                    ],
+                )
+            if dialect == "postgresql":
+                conn.execute(
+                    text(
+                        """
+                        UPDATE orders
+                        SET prep_deadline_at = COALESCE(confirmed_at, created_at) + INTERVAL '30 minutes'
+                        WHERE payment_status = 'CONFIRMED' AND prep_deadline_at IS NULL
+                        """
+                    )
+                )
+
+        # 4. Sync order_qr_codes separate Kitchen QR columns (migration 2a3b4c5d6e7f)
+        if insp.has_table("order_qr_codes"):
+            qr_cols = {c["name"] for c in insp.get_columns("order_qr_codes")}
+            qr_col_defs: list[tuple[str, str]] = [
+                ("kitchen_qr_token_hash", "VARCHAR(128)"),
+                ("kitchen_qr_payload_encoded", "VARCHAR(512)"),
+                ("kitchen_qr_used_at", ts_type),
+                ("kitchen_qr_scanned_by_user_id", f"{uuid_type} REFERENCES users(id) ON DELETE SET NULL"),
+            ]
+            for col_name, col_def in qr_col_defs:
+                if col_name not in qr_cols:
+                    if dialect == "postgresql":
+                        conn.execute(text(f"ALTER TABLE order_qr_codes ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE order_qr_codes ADD COLUMN {col_name} {col_def}"))
+            _ensure_indexes(
+                conn,
+                [
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_order_qr_codes_kitchen_qr_token_hash ON order_qr_codes (kitchen_qr_token_hash)",
+                ],
+            )
 
 
 def ensure_production_schema(target_engine: Engine) -> bool:

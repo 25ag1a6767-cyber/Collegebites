@@ -96,10 +96,41 @@ def compute_order_version(db: Session, order_id: UUID) -> Optional[str]:
             Order.ready_at,
             Order.completed_at,
             Order.updated_at,
+            Order.prep_deadline_at,
+            Order.is_delayed,
+            Order.warning_10_sent_at,
+            Order.warning_5_sent_at,
         ).where(Order.id == order_id)
     ).first()
     if not row:
         return None
+    # Zero-cost SLA evaluation during active SSE ticks ONLY within 10 minutes of (or past) prep_deadline_at
+    if row[4] == "CONFIRMED" and row[3] in queue_service.ACTIVE_QUEUE_WAITING_STATUSES and row[10] is not None:
+        now_utc = datetime.now(timezone.utc)
+        dl = row[10] if row[10].tzinfo else row[10].replace(tzinfo=timezone.utc)
+        if (dl - now_utc).total_seconds() <= queue_service.WARNING_10_THRESHOLD_SECONDS:
+            ord_obj = db.get(Order, order_id)
+            if ord_obj and queue_service.evaluate_order_sla_and_warnings(db, [ord_obj], now=now_utc) > 0:
+                row = db.execute(
+                    select(
+                        Order.id,
+                        Order.canteen_id,
+                        Order.counter_id,
+                        Order.status,
+                        Order.payment_status,
+                        Order.is_priority,
+                        Order.delayed_minutes,
+                        Order.ready_at,
+                        Order.completed_at,
+                        Order.updated_at,
+                        Order.prep_deadline_at,
+                        Order.is_delayed,
+                        Order.warning_10_sent_at,
+                        Order.warning_5_sent_at,
+                    ).where(Order.id == order_id)
+                ).first()
+                if not row:
+                    return None
     token_code = db.scalar(select(PickupToken.token_code).where(PickupToken.order_id == order_id))
     qr_revoked = db.scalar(select(OrderQRCode.revoked_at).where(OrderQRCode.order_id == order_id))
     hist_count = db.scalar(select(func.count(OrderStatusHistory.id)).where(OrderStatusHistory.order_id == order_id)) or 0
@@ -111,12 +142,14 @@ def compute_order_version(db: Session, order_id: UUID) -> Optional[str]:
                 func.max(Order.updated_at),
                 func.coalesce(func.sum(case((Order.is_priority.is_(True), 1), else_=0)), 0),
                 func.coalesce(func.sum(Order.delayed_minutes), 0),
+                func.coalesce(func.sum(case((Order.is_delayed.is_(True), 1), else_=0)), 0),
             ).where(
                 Order.canteen_id == row[1],
+                Order.payment_status == "CONFIRMED",
                 Order.status.in_(queue_service.ACTIVE_QUEUE_WAITING_STATUSES),
             )
         ).one()
-        queue_fp = f"{q_row[0] or 0}:{q_row[1].isoformat() if q_row[1] else ''}:{q_row[2] or 0}:{q_row[3] or 0}"
+        queue_fp = f"{q_row[0] or 0}:{q_row[1].isoformat() if q_row[1] else ''}:{q_row[2] or 0}:{q_row[3] or 0}:{q_row[4] or 0}"
     raw = "|".join(
         [
             str(row[0]),
@@ -128,6 +161,9 @@ def compute_order_version(db: Session, order_id: UUID) -> Optional[str]:
             row[7].isoformat() if row[7] else "",
             row[8].isoformat() if row[8] else "",
             row[9].isoformat() if row[9] else "",
+            str(bool(row[11])),
+            row[12].isoformat() if row[12] else "",
+            row[13].isoformat() if row[13] else "",
             str(token_code or ""),
             qr_revoked.isoformat() if qr_revoked else "",
             str(hist_count),
@@ -178,6 +214,7 @@ def compute_staff_orders_version(
         func.coalesce(func.sum(case((Order.status == "COMPLETED", 1), else_=0)), 0),
         func.coalesce(func.sum(case((Order.status.in_(("CANCELLED", "REJECTED")), 1), else_=0)), 0),
         func.coalesce(func.sum(Order.delayed_minutes), 0),
+        func.coalesce(func.sum(case((Order.is_delayed.is_(True), 1), else_=0)), 0),
         func.coalesce(func.sum(case((Order.is_priority.is_(True), 1), else_=0)), 0),
     ).where(or_(Order.created_at >= since_window, Order.status.in_(active_statuses)))
     if canteen_id is not None:
@@ -208,7 +245,7 @@ def compute_staff_orders_version(
             str(row[0] or 0),
             row[1].isoformat() if row[1] else "",
             row[2].isoformat() if row[2] else "",
-            *(str(row[idx] or 0) for idx in range(3, 12)),
+            *(str(row[idx] or 0) for idx in range(3, 13)),
             str(item_prep_ready),
         ]
     )
@@ -310,13 +347,19 @@ def fetch_staff_orders_snapshot(
     payment_status: Optional[str] = None,
     q: Optional[str] = None,
     limit: int = 100,
+    include_kitchen_qr: bool = False,
 ) -> dict[str, Any]:
     stmt = (
         select(Order)
         .options(selectinload(Order.items).selectinload(OrderItem.customizations), selectinload(Order.status_history))
-        .order_by(Order.created_at.desc())
+        .order_by(Order.is_delayed.desc(), Order.is_priority.desc(), Order.created_at.desc())
         .limit(limit)
     )
+    if include_kitchen_qr:
+        stmt = stmt.where(
+            Order.payment_status == "CONFIRMED",
+            Order.status.in_(("PLACED", "ACCEPTED", "PREPARING", "READY")),
+        )
     if canteen_id is not None:
         stmt = stmt.where(Order.canteen_id == canteen_id)
     if status_filter:
@@ -334,7 +377,7 @@ def fetch_staff_orders_snapshot(
             )
         )
     orders = db.scalars(stmt).all()
-    serialized = order_service.serialize_orders_batch(db, list(orders))
+    serialized = order_service.serialize_orders_batch(db, list(orders), include_kitchen_qr=include_kitchen_qr)
     board = pickup_service.get_digital_token_board(db, canteen_id)
     version = compute_staff_orders_version(
         db,

@@ -15,6 +15,7 @@ from app.core.permissions import (
     AuthenticatedPrincipal,
     enforce_canteen_scope,
     require_roles,
+    scoped_canteen_for_principal,
 )
 from app.models.inventory import InventoryItem
 from app.models.menu import FoodItem
@@ -33,6 +34,54 @@ def _enforce_order_scope(db: Session, principal: AuthenticatedPrincipal, order_i
     if not ord_row:
         raise HTTPException(status_code=404, detail="Order not found")
     enforce_canteen_scope(principal, ord_row.canteen_id)
+
+
+class KitchenQRScanIn(BaseModel):
+    qr_payload: str = Field(min_length=8, max_length=512)
+
+
+@router.get("/orders", response_model=list[OrderOut])
+def get_unified_kitchen_orders(
+    canteen_id: Optional[UUID] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    kitchen_id: Optional[UUID] = Query(default=None),
+    station_id: Optional[UUID] = Query(default=None),
+    include_stale: bool = Query(default=False),
+    limit: int = Query(default=120, ge=1, le=300),
+    offset: int = Query(default=0, ge=0),
+    principal: AuthenticatedPrincipal = Depends(require_roles(*KITCHEN_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Single unified Kitchen Display feed returning all incoming paid active orders."""
+    scoped_cid = scoped_canteen_for_principal(principal, canteen_id) if canteen_id is not None else None
+    if scoped_cid is None and not principal.has_role(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN):
+        scoped_cid = principal.assigned_canteen_id
+    return kitchen_service.list_kitchen_orders(
+        db,
+        canteen_id=scoped_cid,
+        status_filter=status,
+        kitchen_id=kitchen_id,
+        station_id=station_id,
+        include_stale=include_stale,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/qr/scan-ready")
+def scan_kitchen_qr_ready(
+    payload: KitchenQRScanIn,
+    principal: AuthenticatedPrincipal = Depends(require_roles(*KITCHEN_ROLES)),
+    db: Session = Depends(get_db),
+):
+    """Scan Kitchen QR (CBK...) after food preparation to atomically mark order READY."""
+    scoped_cid = None if principal.has_role(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN) else principal.assigned_canteen_id
+    return kitchen_service.scan_kitchen_qr_mark_ready(
+        db,
+        qr_payload=payload.qr_payload,
+        staff_user_id=principal.user.id,
+        scoped_canteen_id=scoped_cid,
+    )
 
 
 @router.get("/canteens/{canteen_id}/orders", response_model=list[OrderOut])

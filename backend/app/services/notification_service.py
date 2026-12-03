@@ -588,6 +588,141 @@ def notify_order_ready(db: Session, order: Order) -> None:
     )
 
 
+def _dispatch_free_push_only(
+    db: Session,
+    *,
+    order: Order,
+    title: str,
+    msg: str,
+    event_type: str,
+    priority: str,
+    dedup_suffix: str,
+    extra_meta: Optional[dict] = None,
+) -> bool:
+    """Create a deduplicated in-app notification + free VAPID Web Push (never invokes paid SMS/WhatsApp)."""
+    meta = {"order_number": order.order_number, **(extra_meta or {})}
+    if not order.customer_id:
+        dedup = f"{event_type}:guest:{order.id}:{dedup_suffix}"
+        existing = db.scalar(select(Notification.id).where(Notification.dedup_key == dedup))
+        if existing:
+            return False
+        _create_notification(
+            db,
+            canteen_id=order.canteen_id,
+            order_id=order.id,
+            channel="in_app",
+            category="order",
+            priority=priority,
+            title=title,
+            message=msg,
+            event_type=event_type,
+            dedup_key=dedup,
+            metadata_json=meta,
+        )
+        return True
+
+    pref = db.scalar(select(NotificationPreference).where(NotificationPreference.user_id == order.customer_id))
+    dedup = f"{event_type}:{order.id}:{order.customer_id}:{dedup_suffix}"
+    notif, created = _create_notification(
+        db,
+        user_id=order.customer_id,
+        canteen_id=order.canteen_id,
+        order_id=order.id,
+        channel="in_app",
+        category="order",
+        priority=priority,
+        title=title,
+        message=msg,
+        event_type=event_type,
+        dedup_key=dedup,
+        metadata_json=meta,
+    )
+    if not created or notif is None:
+        return False
+
+    if pref and pref.push_enabled and pref.web_push_subscriptions:
+        st, wp_errs = _send_web_push_for_pref(
+            pref,
+            title=title,
+            msg=msg,
+            url_path=f"/orders/{order.order_number}",
+            data={"order_number": order.order_number, "event_type": event_type},
+        )
+        _record_delivery(
+            db,
+            notification=notif,
+            channel="web_push",
+            recipient_masked="web_push_endpoint",
+            status=st,
+            provider_name="vapid_web_push",
+            last_error=",".join(wp_errs[:3]) if wp_errs else None,
+        )
+    return True
+
+
+def notify_order_prep_warning(db: Session, order: Order, *, minutes_left: int) -> bool:
+    """Idempotent 10-minute or 5-minute preparation countdown warning (in-app + Web Push only)."""
+    if minutes_left <= 5:
+        title = f"5 Minutes Remaining • {order.order_number}"
+        msg = f"Only 5 minutes remain in the 30-minute preparation window for order {order.order_number}. Kitchen is prioritizing your food."
+        return _dispatch_free_push_only(
+            db,
+            order=order,
+            title=title,
+            msg=msg,
+            event_type="order_warning_5m",
+            priority="high",
+            dedup_suffix="5m",
+            extra_meta={"warning_stage": "warning_5m", "minutes_left": 5},
+        )
+    title = f"10 Minutes Remaining • {order.order_number}"
+    msg = f"10 minutes remain in the 30-minute preparation target for order {order.order_number}."
+    return _dispatch_free_push_only(
+        db,
+        order=order,
+        title=title,
+        msg=msg,
+        event_type="order_warning_10m",
+        priority="normal",
+        dedup_suffix="10m",
+        extra_meta={"warning_stage": "warning_10m", "minutes_left": 10},
+    )
+
+
+def notify_order_sla_delayed(db: Session, order: Order) -> bool:
+    """Idempotent notification when an order crosses the 30-minute preparation deadline without becoming READY."""
+    title = f"Order Delayed • {order.order_number}"
+    msg = (
+        f"Order {order.order_number} has exceeded the 30-minute preparation target and is marked DELAYED. "
+        "It remains active in the kitchen queue and your pickup QR stays valid."
+    )
+    sent = _dispatch_free_push_only(
+        db,
+        order=order,
+        title=title,
+        msg=msg,
+        event_type="order_sla_delayed",
+        priority="critical",
+        dedup_suffix="0m",
+        extra_meta={"warning_stage": "delayed", "is_delayed": True},
+    )
+    if sent:
+        create_role_notifications(
+            db,
+            roles=["kitchen_staff", "canteen_manager"],
+            canteen_id=order.canteen_id,
+            order_id=order.id,
+            event_type="kitchen_order_delayed",
+            category="order",
+            priority="high",
+            title=f"SLA Delay Alert • {order.order_number}",
+            message=f"Order {order.order_number} crossed 30 minutes and is marked DELAYED. Scan Kitchen QR once prepared.",
+            event_id_base=f"kitchen_sla_delayed:{order.id}",
+            metadata_json={"order_number": order.order_number, "is_delayed": True},
+        )
+    return sent
+
+
 def notify_order_completed(db: Session, order: Order) -> None:
     title = "Order Collected"
     msg = f"Order {order.order_number} handover completed. Enjoy your meal!"
@@ -1215,9 +1350,12 @@ def retry_failed_notification(
         elif d.channel == "web_push" and pref and pref.web_push_subscriptions:
             any_ok = False
             reason = "web_push_failed"
+            meta = notif.metadata_json or {}
+            ord_num = meta.get("order_number")
+            target_url = f"/orders/{ord_num}" if ord_num else "/orders"
             for sub in pref.web_push_subscriptions:
                 if isinstance(sub, dict):
-                    ok_w, r_w = send_web_push(sub, notif.title, notif.message, "/", notif.metadata_json or {})
+                    ok_w, r_w = send_web_push(sub, notif.title, notif.message, target_url, meta)
                     if ok_w:
                         any_ok = True
                         reason = r_w

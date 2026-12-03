@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.http_cache import set_private_no_store
+from app.core.http_cache import apply_etag_and_check_304, set_private_no_store
 from app.core.permissions import (
     ROLE_CANTEEN_MANAGER,
     ROLE_CASHIER,
@@ -27,6 +27,7 @@ from app.schemas.operations import (
     OperationalTokenBoardResponse,
     PickupVerifyRequest,
     PickupVerifyResponse,
+    PublicPickupBoardResponse,
 )
 from app.services import pickup_service
 
@@ -53,6 +54,10 @@ def verify_pickup(
         enforce_canteen_scope(principal, payload.canteen_id)
         if not payload.canteen_id:
             payload.canteen_id = principal.assigned_canteen_id
+    counter_lock = scoped_counter_for_principal(principal)
+    if counter_lock is not None:
+        # Counter-assigned pickup staff are strictly scoped to their own counter
+        payload.counter_id = counter_lock
     return pickup_service.verify_pickup(db, payload, principal.user.id)
 
 
@@ -66,7 +71,36 @@ def confirm_handover(
     if not ord_row:
         raise HTTPException(status_code=404, detail="Order not found")
     enforce_canteen_scope(principal, ord_row.canteen_id)
+    counter_lock = scoped_counter_for_principal(principal)
+    if counter_lock is not None:
+        payload.counter_id = counter_lock
     return pickup_service.confirm_handover(db, payload, principal.user.id)
+
+
+@router.get("/public-board", response_model=PublicPickupBoardResponse)
+def get_public_pickup_board(
+    request: Request,
+    response: Response,
+    canteen_id: Optional[UUID] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """
+    Public PII-free cafeteria pickup display for Counter 1 & Counter 2.
+    Cached via Edge CDN (s-maxage=2s, swr=5s) and weak ETag (304 Not Modified)
+    so 1,000+ concurrent viewers add near-zero load to PostgreSQL at ₹0.
+    """
+    board = pickup_service.get_public_pickup_board(db, canteen_id=canteen_id)
+    not_modified = apply_etag_and_check_304(
+        request,
+        response,
+        f"pubboard:{canteen_id or 'all'}:{board.version}",
+        s_maxage=2,
+        swr=5,
+        max_age=0,
+    )
+    if not_modified is not None:
+        return not_modified
+    return board
 
 
 @router.get("/board", response_model=DigitalBoardResponse)
@@ -105,4 +139,12 @@ def get_operational_token_board(
     set_private_no_store(response)
     scoped_canteen = scoped_canteen_for_principal(principal, canteen_id)
     counter_lock = scoped_counter_for_principal(principal)
-    return pickup_service.get_operational_token_board(db, scoped_canteen, counter_id=counter_lock)
+    can_view_pickup_qr = principal.has_role(
+        ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER, ROLE_PICKUP_STAFF
+    )
+    return pickup_service.get_operational_token_board(
+        db,
+        scoped_canteen,
+        counter_id=counter_lock,
+        include_pickup_qr_path=can_view_pickup_qr,
+    )

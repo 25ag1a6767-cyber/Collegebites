@@ -153,6 +153,12 @@ class OrderQRCode(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     token_hash: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
     verification_path: Mapped[str] = mapped_column(String(255), nullable=False)
     qr_payload_encoded: Mapped[str] = mapped_column(String(512), nullable=False)
+    kitchen_qr_token_hash: Mapped[Optional[str]] = mapped_column(String(128), unique=True, index=True)
+    kitchen_qr_payload_encoded: Mapped[Optional[str]] = mapped_column(String(512))
+    kitchen_qr_used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    kitchen_qr_scanned_by_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL")
+    )
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     revocation_reason: Mapped[Optional[str]] = mapped_column(String(255))

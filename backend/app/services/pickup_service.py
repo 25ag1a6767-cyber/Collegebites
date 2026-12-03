@@ -7,8 +7,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.cache import NS_BOARD, cache_manager
-from app.core.security import sha256_hex, verify_signed_qr_token_format
+from app.core.cache import NS_BOARD, cache_manager, invalidate_board_and_queue
+from app.core.security import sha256_hex, verify_signed_kitchen_qr_token_format, verify_signed_qr_token_format
 from app.core.time_utils import today_college
 from app.models.auth import User
 from app.models.college import Canteen, Counter, KitchenStation
@@ -27,6 +27,9 @@ from app.schemas.operations import (
     OperationalTokenCard,
     PickupVerifyRequest,
     PickupVerifyResponse,
+    PublicBoardCounterColumn,
+    PublicBoardTokenItem,
+    PublicPickupBoardResponse,
     TokenBoardItem,
     TokenBoardOrderItemDetail,
 )
@@ -101,6 +104,26 @@ def verify_pickup(db: Session, payload: PickupVerifyRequest, staff_user_id: UUID
         method = "qr_scan"
         raw_token = _extract_qr_token(payload.qr_payload)
         presented = raw_token
+        if verify_signed_kitchen_qr_token_format(raw_token):
+            _log_verification(
+                db,
+                order=None,
+                token_row=None,
+                staff_user_id=staff_user_id,
+                canteen_id=payload.canteen_id,
+                counter_id=payload.counter_id,
+                method=method,
+                presented=presented,
+                result_code="WRONG_QR_TYPE",
+                is_valid=False,
+                details="Kitchen completion QR scanned at pickup counter instead of Customer Pickup QR",
+            )
+            return PickupVerifyResponse(
+                valid=False,
+                can_handover=False,
+                result_code="WRONG_QR_TYPE",
+                message="This is a Kitchen QR (CBK). Ask the customer to show their Pickup QR code.",
+            )
         if not verify_signed_qr_token_format(raw_token):
             _log_verification(
                 db,
@@ -329,6 +352,9 @@ def confirm_handover(db: Session, payload: HandoverConfirmRequest, staff_user_id
     now = datetime.now(timezone.utc)
     transition_order_status(db, order, "COMPLETED", actor_user_id=staff_user_id, reason="Food handed over at pickup counter")
     token_row.status = "HANDED_OVER"
+    qr_rec = db.scalar(select(OrderQRCode).where(OrderQRCode.order_id == order.id).with_for_update())
+    if qr_rec and qr_rec.kitchen_qr_used_at is None:
+        qr_rec.kitchen_qr_used_at = now
 
     resv = db.scalar(select(SlotReservation).where(SlotReservation.order_id == order.id))
     if resv and resv.status == "reserved":
@@ -358,6 +384,7 @@ def confirm_handover(db: Session, payload: HandoverConfirmRequest, staff_user_id
         db.rollback()
         raise HTTPException(status_code=409, detail="Order has already been collected") from exc
     db.refresh(handover)
+    invalidate_board_and_queue(order.canteen_id)
 
     try:
         from app.services.notification_service import notify_order_completed
@@ -532,15 +559,174 @@ def get_digital_token_board(
     return board_out
 
 
+def get_public_pickup_board(
+    db: Session,
+    canteen_id: Optional[UUID] = None,
+) -> PublicPickupBoardResponse:
+    """
+    Public, strictly PII-free cafeteria pickup display for Counter 1 & Counter 2.
+    Safe for unauthenticated cafeteria TV screens and CDN Edge caching (ETag + s-maxage).
+    Never includes customer name, email, phone, payment details, order number, items, or QR secrets.
+    """
+    cache_ns = f"{NS_BOARD}:{canteen_id}" if canteen_id is not None else NS_BOARD
+    cache_key = f"public_board:{canteen_id or 'all'}"
+    hit, cached = cache_manager.get_json(cache_ns, cache_key, l1_ttl=1.5)
+    if hit and isinstance(cached, dict):
+        return PublicPickupBoardResponse.model_validate(cached)
+
+    canteen_name = "CollegeBites Cafeteria"
+    if canteen_id is not None:
+        canteen = db.get(Canteen, canteen_id)
+        if not canteen or not canteen.is_active:
+            raise HTTPException(status_code=404, detail="Canteen not found")
+        canteen_name = canteen.name
+
+    counter_stmt = (
+        select(Counter.id, Counter.code, Counter.name, Canteen.name)
+        .join(Canteen, Canteen.id == Counter.canteen_id)
+        .where(Counter.is_active.is_(True), Canteen.is_active.is_(True))
+        .order_by(Canteen.name.asc(), Counter.code.asc(), Counter.name.asc())
+    )
+    if canteen_id is not None:
+        counter_stmt = counter_stmt.where(Counter.canteen_id == canteen_id)
+    counter_rows = db.execute(counter_stmt).all()
+
+    columns_by_id: dict[UUID, PublicBoardCounterColumn] = {}
+    ordered_counter_ids: list[UUID] = []
+    for cnt_id, cnt_code, cnt_name, cname in counter_rows:
+        ordered_counter_ids.append(cnt_id)
+        columns_by_id[cnt_id] = PublicBoardCounterColumn(
+            counter_code=cnt_code,
+            counter_name=cnt_name,
+            canteen_name=cname,
+            ready_tokens=[],
+            preparing_count=0,
+        )
+
+    today = today_college()
+    active_stmt = (
+        select(
+            PickupToken.token_code,
+            PickupToken.sequence_number,
+            Counter.id,
+            Counter.code,
+            Counter.name,
+            Canteen.name,
+            Order.status,
+            Order.ready_at,
+            Order.completed_at,
+            Order.updated_at,
+        )
+        .join(Order, Order.id == PickupToken.order_id)
+        .join(Counter, Counter.id == PickupToken.counter_id)
+        .join(Canteen, Canteen.id == Order.canteen_id)
+        .where(
+            Canteen.is_active.is_(True),
+            PickupToken.service_date == today,
+            Order.payment_status == "CONFIRMED",
+            Order.status.in_(("PLACED", "ACCEPTED", "PREPARING", "READY")),
+        )
+        .order_by(Order.ready_at.desc(), PickupToken.sequence_number.asc())
+        .limit(120)
+    )
+    collected_stmt = (
+        select(
+            PickupToken.token_code,
+            PickupToken.sequence_number,
+            Counter.id,
+            Counter.code,
+            Counter.name,
+            Canteen.name,
+            Order.status,
+            Order.ready_at,
+            Order.completed_at,
+            Order.updated_at,
+        )
+        .join(Order, Order.id == PickupToken.order_id)
+        .join(Counter, Counter.id == PickupToken.counter_id)
+        .join(Canteen, Canteen.id == Order.canteen_id)
+        .where(
+            Canteen.is_active.is_(True),
+            PickupToken.service_date == today,
+            Order.payment_status == "CONFIRMED",
+            Order.status == "COMPLETED",
+        )
+        .order_by(Order.completed_at.desc(), PickupToken.sequence_number.desc())
+        .limit(16)
+    )
+    if canteen_id is not None:
+        active_stmt = active_stmt.where(Order.canteen_id == canteen_id)
+        collected_stmt = collected_stmt.where(Order.canteen_id == canteen_id)
+
+    active_rows = db.execute(active_stmt).all()
+    collected_rows = db.execute(collected_stmt).all()
+
+    ready_flat: list[PublicBoardTokenItem] = []
+    preparing_flat: list[PublicBoardTokenItem] = []
+    collected_flat: list[PublicBoardTokenItem] = []
+    fp_parts = [f"pub|{today.isoformat()}|{canteen_id or 'all'}"]
+
+    for tc, seq, cnt_id, cnt_code, cnt_name, cname, st, ready_at, completed_at, upd in active_rows:
+        pub_status = "READY" if st == "READY" else "PREPARING"
+        item = PublicBoardTokenItem(
+            token_code=tc,
+            counter_code=cnt_code,
+            counter_name=cnt_name,
+            canteen_name=cname,
+            status=pub_status,
+            sequence_number=int(seq or 0),
+            ready_at=ready_at,
+            collected_at=None,
+        )
+        fp_parts.append(f"{tc}:{cnt_code}:{pub_status}:{upd.isoformat() if upd else ''}")
+        if pub_status == "READY":
+            ready_flat.append(item)
+            if cnt_id in columns_by_id:
+                columns_by_id[cnt_id].ready_tokens.append(item)
+        else:
+            preparing_flat.append(item)
+            if cnt_id in columns_by_id:
+                columns_by_id[cnt_id].preparing_count += 1
+
+    for tc, seq, _cnt_id, cnt_code, cnt_name, cname, _st, ready_at, completed_at, upd in collected_rows:
+        item = PublicBoardTokenItem(
+            token_code=tc,
+            counter_code=cnt_code,
+            counter_name=cnt_name,
+            canteen_name=cname,
+            status="COLLECTED",
+            sequence_number=int(seq or 0),
+            ready_at=ready_at,
+            collected_at=completed_at,
+        )
+        collected_flat.append(item)
+        fp_parts.append(f"{tc}:{cnt_code}:COLLECTED:{upd.isoformat() if upd else ''}")
+
+    version = sha256_hex("|".join(fp_parts))[:16]
+    out = PublicPickupBoardResponse(
+        canteen_id=canteen_id,
+        canteen_name=canteen_name,
+        counters=[columns_by_id[cid] for cid in ordered_counter_ids],
+        ready_for_pickup=ready_flat,
+        now_preparing=preparing_flat,
+        recently_collected=collected_flat,
+        server_time=datetime.now(timezone.utc),
+        version=version,
+    )
+    cache_manager.set_json(cache_ns, cache_key, out.model_dump(mode="json"), ttl_seconds=3, l1_ttl=1.5)
+    return out
+
+
 def get_operational_token_board(
     db: Session,
     canteen_id: Optional[UUID] = None,
     *,
     counter_id: Optional[UUID] = None,
+    include_pickup_qr_path: bool = False,
 ) -> OperationalTokenBoardResponse:
     """Real-time 5-section operational Token Board for Canteen Managers, Kitchen & Pickup Staff."""
     cache_ns = f"{NS_BOARD}:{canteen_id}" if canteen_id is not None else NS_BOARD
-    cache_key = f"ops:{canteen_id or 'all'}:{counter_id or 'all'}"
+    cache_key = f"ops:{canteen_id or 'all'}:{counter_id or 'all'}:{int(bool(include_pickup_qr_path))}"
     hit, cached = cache_manager.get_json(cache_ns, cache_key, l1_ttl=1.0)
     if hit and isinstance(cached, dict):
         return OperationalTokenBoardResponse.model_validate(cached)
@@ -681,7 +867,7 @@ def get_operational_token_board(
             token_code=tc,
             sequence_number=seq,
             qr_reference=qr_ref,
-            qr_verification_path=qr_path,
+            qr_verification_path=qr_path if include_pickup_qr_path else None,
             canteen_id=cid,
             canteen_name=cname,
             counter_id=cnt_id,

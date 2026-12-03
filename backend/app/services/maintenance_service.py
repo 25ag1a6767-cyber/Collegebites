@@ -108,7 +108,9 @@ def run_scheduled_maintenance(
         actor_user_id=actor_user_id,
     )
     from app.services.receipt_service import process_retryable_network_print_jobs
+    from app.services.queue_service import sweep_active_order_sla_deadlines
 
+    sla_sweep_stats = sweep_active_order_sla_deadlines(db)
     print_recovery_stats = process_retryable_network_print_jobs(db)
     backup_stats = backup_service.run_scheduled_backup_if_due(db, trigger="cron")
     record_audit_log(
@@ -124,6 +126,8 @@ def run_scheduled_maintenance(
             "overdue_cleaning_notified": overdue_cleaning_notified,
             "reconciled_checked": reconcil_stats["total_checked"],
             "reconciled_discrepancies": reconcil_stats["discrepancy_count"],
+            "sla_checked_orders": sla_sweep_stats.get("checked_orders", 0),
+            "sla_events_triggered": sla_sweep_stats.get("events_triggered", 0),
             "print_jobs_recovered": print_recovery_stats.get("completed", 0),
             "backup_ran": backup_stats.get("ran", False),
         },
@@ -138,6 +142,7 @@ def run_scheduled_maintenance(
         "overdue_cleaning_notified": overdue_cleaning_notified,
         "reconciled_checked": reconcil_stats["total_checked"],
         "reconciled_discrepancies": reconcil_stats["discrepancy_count"],
+        "sla_sweep": sla_sweep_stats,
         "print_recovery": print_recovery_stats,
         "backup_status": backup_stats,
     }

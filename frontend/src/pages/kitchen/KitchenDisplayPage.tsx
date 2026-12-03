@@ -1,11 +1,13 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, BellRing, Check, Clock, Flame, Printer, Search, Star, Trash2, Volume2, VolumeX } from "lucide-react";
+import { Html5Qrcode } from "html5-qrcode";
+import { QRCodeSVG } from "qrcode.react";
+import { AlertTriangle, Camera, CheckCircle2, Clock, Printer, QrCode, Search, Star, Trash2, Volume2, VolumeX, XCircle } from "lucide-react";
 import { api, getApiError } from "../../api/client";
 import { useRealtimeSync } from "../../hooks/useRealtimeSync";
 import { useAppStore } from "../../store/useAppStore";
 import { useOfflineStore } from "../../store/useOfflineStore";
-import { executeOrQueueSafeMutation, fetchWithOfflineCache } from "../../utils/offlineSync";
+import { fetchWithOfflineCache } from "../../utils/offlineSync";
 import type { Canteen, FoodItem, Order } from "../../types";
 import { playOrderAlertChime, showBrowserNotification } from "../../utils/notifications";
 import { BrandLogo } from "../../components/branding/BrandLogo";
@@ -38,9 +40,10 @@ export const KitchenDisplayPage: React.FC = () => {
     queryFn: async () => (await api.get("/canteens")).data,
   });
 
-  const [canteenId, setCanteenId] = useState<string>(user?.assigned_canteen_id || selectedCanteenId || "");
+  const [canteenId, setCanteenId] = useState<string>(isCollegeWide ? "" : user?.assigned_canteen_id || selectedCanteenId || "");
   const activeCanteenId =
     !isCollegeWide && user?.assigned_canteen_id ? user.assigned_canteen_id : canteenId || canteens[0]?.id || "";
+  const unifiedFeedCanteenId = isCollegeWide ? canteenId : activeCanteenId;
   const [kitchenId, setKitchenId] = useState("");
   const [stationId, setStationId] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -48,6 +51,17 @@ export const KitchenDisplayPage: React.FC = () => {
   const [includeStale, setIncludeStale] = useState(false);
   const [kdsView, setKdsView] = useState<"orders" | "grouped" | "production" | "printer_recovery">("orders");
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [qrScanInput, setQrScanInput] = useState("");
+  const [qrScanBusy, setQrScanBusy] = useState(false);
+  const [qrCameraActive, setQrCameraActive] = useState(false);
+  const [lastQrResult, setLastQrResult] = useState<{
+    valid: boolean;
+    result_code: string;
+    message: string;
+  } | null>(null);
+  const qrInputRef = useRef<HTMLInputElement | null>(null);
+  const qrCameraRef = useRef<Html5Qrcode | null>(null);
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [delayModalOrder, setDelayModalOrder] = useState<Order | null>(null);
   const [delayMins, setDelayMins] = useState(10);
   const [delayReason, setDelayReason] = useState("High kitchen load");
@@ -75,8 +89,14 @@ export const KitchenDisplayPage: React.FC = () => {
     const id = setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
       setNowMs(Date.now());
-    }, 5000);
+    }, 1000);
     return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      qrCameraRef.current?.stop().catch(() => {});
+    };
   }, []);
 
   useEffect(() => {
@@ -92,10 +112,12 @@ export const KitchenDisplayPage: React.FC = () => {
   });
 
   const { status: kdsSyncStatus, lastSyncedAt: kdsLastSyncedAt } = useRealtimeSync<{ orders?: Order[] }>({
-    enabled: Boolean(activeCanteenId && accessToken),
-    ssePath: activeCanteenId ? `/realtime/staff/orders/stream?canteen_id=${activeCanteenId}` : null,
+    enabled: Boolean(accessToken),
+    ssePath: unifiedFeedCanteenId
+      ? `/realtime/staff/orders/stream?canteen_id=${unifiedFeedCanteenId}&for_kitchen=true`
+      : `/realtime/staff/orders/stream?for_kitchen=true`,
     wsPath: activeCanteenId ? `/ws/kitchen/${activeCanteenId}` : null,
-    queryKeys: [["kitchen-orders", activeCanteenId, kitchenId, stationId, includeStale], ["kitchen-stations", activeCanteenId]],
+    queryKeys: [["kitchen-orders", unifiedFeedCanteenId || "all", kitchenId, stationId, includeStale], ["kitchen-stations", activeCanteenId]],
     onSnapshot: (snap) => {
       if (snap?.orders) {
         const seenIds = new Set<string>();
@@ -103,15 +125,16 @@ export const KitchenDisplayPage: React.FC = () => {
         const activeOnly = snap.orders.filter((o) => {
           if (!o.id || seenIds.has(o.id)) return false;
           seenIds.add(o.id);
+          if (o.payment_status !== "CONFIRMED") return false;
           if (!["PLACED", "ACCEPTED", "PREPARING", "READY"].includes(o.status)) return false;
           if (!includeStale && new Date(o.created_at).getTime() < serviceWindowCutoffMs) return false;
           if (kitchenId && o.kitchen_id !== kitchenId) return false;
           if (stationId && !o.items.some((it) => it.station_id === stationId)) return false;
           return true;
         });
-        qc.setQueryData(["kitchen-orders", activeCanteenId, kitchenId, stationId, includeStale], activeOnly);
+        qc.setQueryData(["kitchen-orders", unifiedFeedCanteenId || "all", kitchenId, stationId, includeStale], activeOnly);
       } else {
-        qc.invalidateQueries({ queryKey: ["kitchen-orders", activeCanteenId] });
+        qc.invalidateQueries({ queryKey: ["kitchen-orders"] });
       }
     },
   });
@@ -134,16 +157,20 @@ export const KitchenDisplayPage: React.FC = () => {
 
   const isOnline = useOfflineStore((s) => s.isOnline);
   const { data: orders = [], refetch } = useQuery<Order[]>({
-    queryKey: ["kitchen-orders", activeCanteenId, kitchenId, stationId, includeStale],
-    enabled: Boolean(activeCanteenId),
+    queryKey: ["kitchen-orders", unifiedFeedCanteenId || "all", kitchenId, stationId, includeStale],
+    enabled: Boolean(accessToken),
     queryFn: () =>
-      fetchWithOfflineCache(`kds:${activeCanteenId}:${kitchenId}:${stationId}:${includeStale ? "stale" : "live"}`, async () => {
+      fetchWithOfflineCache(`kds:${unifiedFeedCanteenId || "all"}:${kitchenId}:${stationId}:${includeStale ? "stale" : "live"}`, async () => {
         const qs = new URLSearchParams();
+        if (unifiedFeedCanteenId) qs.set("canteen_id", unifiedFeedCanteenId);
         if (kitchenId) qs.set("kitchen_id", kitchenId);
         if (stationId) qs.set("station_id", stationId);
         if (includeStale) qs.set("include_stale", "true");
         const q = qs.toString() ? `?${qs.toString()}` : "";
-        const data = (await api.get(`/kitchen/canteens/${activeCanteenId}/orders${q}`)).data;
+        const data: Order[] = (await api.get(`/kitchen/orders${q}`)).data;
+        if (data[0]?.server_time) {
+          setClockOffsetMs(new Date(data[0].server_time).getTime() - Date.now());
+        }
         return data;
       }),
     refetchInterval: !isOnline ? false : kdsSyncStatus === "live" ? 30000 : 8000,
@@ -201,24 +228,67 @@ export const KitchenDisplayPage: React.FC = () => {
 
   // Real-time stream + WS handled by useRealtimeSync above
 
-  const act = async (url: string, msg: string) => {
+  const submitKitchenQrScan = async (rawPayload: string) => {
+    const trimmed = rawPayload.trim();
+    if (!trimmed || qrScanBusy) return;
+    setQrScanBusy(true);
     try {
-      const res = await executeOrQueueSafeMutation({
-        method: "POST",
-        url,
-        category: "kitchen_status",
-        label: msg,
-        invalidateKeys: [["kitchen-orders", activeCanteenId], ["operational-token-board"]],
-      });
-      if (res.queued) {
-        pushToast(`Offline: queued "${msg}" to sync on reconnect`, "info");
+      const res = await api.post("/kitchen/qr/scan-ready", { qr_payload: trimmed });
+      const data = res.data;
+      setLastQrResult({ valid: Boolean(data.valid), result_code: data.result_code, message: data.message });
+      if (data.valid) {
+        if (soundEnabled) playOrderAlertChime(false);
+        pushToast(data.message || "Order marked READY!", "success");
+        await refetch();
+        qc.invalidateQueries({ queryKey: ["operational-token-board"] });
       } else {
-        pushToast(msg, "success");
-        refetch();
+        pushToast(data.message || "Kitchen QR scan rejected", data.already_ready ? "info" : "error");
       }
     } catch (err) {
-      pushToast(getApiError(err), "error");
+      const msg = getApiError(err, "Kitchen QR validation failed");
+      setLastQrResult({ valid: false, result_code: "ERROR", message: msg });
+      pushToast(msg, "error");
+    } finally {
+      setQrScanBusy(false);
+      setQrScanInput("");
+      setTimeout(() => qrInputRef.current?.focus(), 60);
     }
+  };
+
+  const startKitchenCamera = () => {
+    setQrCameraActive(true);
+    setTimeout(async () => {
+      try {
+        const html5Qr = new Html5Qrcode("cb-kitchen-qr-reader");
+        qrCameraRef.current = html5Qr;
+        await html5Qr.start(
+          { facingMode: "environment" },
+          { fps: 10, qrbox: { width: 220, height: 220 } },
+          async (decodedText) => {
+            try {
+              await html5Qr.stop();
+            } catch {
+              // ignore stop race
+            }
+            setQrCameraActive(false);
+            void submitKitchenQrScan(decodedText);
+          },
+          () => {}
+        );
+      } catch {
+        setQrCameraActive(false);
+        pushToast("Camera unavailable; use USB QR scanner or paste Kitchen QR.", "error");
+      }
+    }, 100);
+  };
+
+  const stopKitchenCamera = async () => {
+    try {
+      await qrCameraRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    setQrCameraActive(false);
   };
 
   const submitDelay = async (e: React.FormEvent) => {
@@ -237,23 +307,20 @@ export const KitchenDisplayPage: React.FC = () => {
     }
   };
 
-  const columns = [
-    { key: "PLACED", title: "New Orders", tone: "amber" as const },
-    { key: "ACCEPTED", title: "Accepted", tone: "blue" as const },
-    { key: "PREPARING", title: "Preparing", tone: "default" as const },
-    { key: "READY", title: "Ready for Counter", tone: "green" as const },
-  ];
+  const syncedNowMs = nowMs + clockOffsetMs;
 
   const overdueCount = useMemo(() => {
     return orders.filter((o) => {
       if (o.status === "READY") return false;
-      const elapsedSecs = (nowMs - new Date(o.confirmed_at || o.created_at).getTime()) / 1000;
-      const slaSecs = (o.estimated_prep_minutes + o.delayed_minutes) * 60;
-      return elapsedSecs > slaSecs;
+      if (o.is_delayed) return true;
+      const deadlineIso = o.prep_deadline_at || o.estimated_pickup_at;
+      if (deadlineIso) return syncedNowMs >= new Date(deadlineIso).getTime();
+      const elapsedSecs = (syncedNowMs - new Date(o.confirmed_at || o.created_at).getTime()) / 1000;
+      return elapsedSecs > 30 * 60;
     }).length;
-  }, [orders, nowMs]);
+  }, [orders, syncedNowMs]);
 
-  const delayedCount = orders.filter((o) => o.delayed_minutes > 0).length;
+  const delayedCount = orders.filter((o) => o.is_delayed || o.delayed_minutes > 0).length;
 
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -264,21 +331,34 @@ export const KitchenDisplayPage: React.FC = () => {
         seen.add(o.id);
         return true;
       })
-      .sort((a, b) => Number(Boolean(b.is_priority)) - Number(Boolean(a.is_priority)))
+      .sort((a, b) => {
+        const delayDiff = Number(Boolean(b.is_delayed)) - Number(Boolean(a.is_delayed));
+        if (delayDiff !== 0) return delayDiff;
+        const prioDiff = Number(Boolean(b.is_priority)) - Number(Boolean(a.is_priority));
+        if (prioDiff !== 0) return prioDiff;
+        return new Date(a.paid_at || a.confirmed_at || a.created_at).getTime() - new Date(b.paid_at || b.confirmed_at || b.created_at).getTime();
+      })
       .filter((o) => {
         if (delayedOnly) {
-          const elapsedSecs = (nowMs - new Date(o.confirmed_at || o.created_at).getTime()) / 1000;
-          const slaSecs = (o.estimated_prep_minutes + o.delayed_minutes) * 60;
-          if (o.delayed_minutes === 0 && elapsedSecs <= slaSecs) return false;
+          const deadlineIso = o.prep_deadline_at || o.estimated_pickup_at;
+          const pastDeadline = deadlineIso ? syncedNowMs >= new Date(deadlineIso).getTime() : false;
+          if (!o.is_delayed && o.delayed_minutes === 0 && !pastDeadline) return false;
         }
         if (!q) return true;
         return (
           (o.pickup_token_code || "").toLowerCase().includes(q) ||
           o.order_number.toLowerCase().includes(q) ||
+          (o.counter_name || "").toLowerCase().includes(q) ||
           o.items.some((i) => i.item_name.toLowerCase().includes(q))
         );
       });
-  }, [orders, delayedOnly, searchQuery, nowMs]);
+  }, [orders, delayedOnly, searchQuery, syncedNowMs]);
+
+  const kitchenQueueOrders = useMemo(
+    () => filteredOrders.filter((o) => ["PLACED", "ACCEPTED", "PREPARING"].includes(o.status)),
+    [filteredOrders]
+  );
+  const readyOrders = useMemo(() => filteredOrders.filter((o) => o.status === "READY"), [filteredOrders]);
 
   const cycleItemPrepStatus = async (itemId: string, current?: string) => {
     const next = current === "PENDING" || !current ? "PREPARING" : current === "PREPARING" ? "READY" : "PENDING";
@@ -338,7 +418,7 @@ export const KitchenDisplayPage: React.FC = () => {
             {includeStale ? "Showing Prior-Day" : "Prior-Day Tickets"}
           </Button>
           <Select
-            value={activeCanteenId}
+            value={unifiedFeedCanteenId}
             disabled={!isCollegeWide && Boolean(user?.assigned_canteen_id)}
             onChange={(e) => {
               setCanteenId(e.target.value);
@@ -347,6 +427,7 @@ export const KitchenDisplayPage: React.FC = () => {
             }}
             className="w-48 bg-slate-800 border-slate-700 text-white"
           >
+            {isCollegeWide && <option value="">All Cafeteria Orders</option>}
             {canteens.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
@@ -458,200 +539,292 @@ export const KitchenDisplayPage: React.FC = () => {
           )}
         </Card>
       ) : (
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        {columns.map((col) => {
-          const colOrders = filteredOrders.filter((o) => o.status === col.key);
-          return (
-            <div key={col.key} className="rounded-2xl border border-slate-200 bg-slate-100/70 p-3 space-y-3 min-h-[420px]">
-              <div className="flex items-center justify-between px-1">
-                <h2 className="font-extrabold text-sm text-slate-800">{col.title}</h2>
-                <Badge tone={col.tone}>{colOrders.length}</Badge>
+      <div className="space-y-4">
+        {/* Phase 4: USB HID + Camera Kitchen QR Scanner Bar (Confirms READY without manual Accept/Start Prep) */}
+        <Card className="p-4 border-[#76010d]/25 bg-white">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#380106] text-[#fdedce] shrink-0">
+                <QrCode className="h-5 w-5" />
               </div>
+              <div>
+                <h2 className="text-sm font-extrabold text-slate-900">Scan Kitchen QR to Confirm READY</h2>
+                <p className="text-xs text-slate-500">
+                  Paid orders enter the kitchen queue automatically. After preparation, scan the Kitchen QR (USB scanner or camera) to mark READY.
+                </p>
+              </div>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitKitchenQrScan(qrScanInput);
+              }}
+              className="flex flex-wrap items-center gap-2 lg:min-w-[440px]"
+            >
+              <Input
+                ref={qrInputRef}
+                value={qrScanInput}
+                onChange={(e) => setQrScanInput(e.target.value)}
+                placeholder="Scan Kitchen QR (CBK...) with USB scanner..."
+                className="flex-1 min-w-[230px] font-mono text-xs"
+                autoFocus
+                disabled={qrScanBusy}
+              />
+              <Button type="submit" size="sm" variant="primary" disabled={qrScanBusy || !qrScanInput.trim()}>
+                {qrScanBusy ? "Validating..." : "Confirm READY"}
+              </Button>
+              {!qrCameraActive ? (
+                <Button type="button" size="sm" variant="outline" onClick={startKitchenCamera}>
+                  <Camera className="h-4 w-4" /> Camera
+                </Button>
+              ) : (
+                <Button type="button" size="sm" variant="danger" onClick={stopKitchenCamera}>
+                  Stop Camera
+                </Button>
+              )}
+            </form>
+          </div>
+          {qrCameraActive && (
+            <div id="cb-kitchen-qr-reader" className="mt-3 max-w-xs overflow-hidden rounded-xl border border-slate-300" />
+          )}
+          {lastQrResult && (
+            <div
+              className={`mt-3 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold ${
+                lastQrResult.valid
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+                  : lastQrResult.result_code === "ALREADY_READY"
+                  ? "border-amber-300 bg-amber-50 text-amber-900"
+                  : "border-red-300 bg-red-50 text-red-900"
+              }`}
+            >
+              {lastQrResult.valid ? (
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+              ) : (
+                <XCircle className="h-4 w-4 text-red-600 shrink-0" />
+              )}
+              <span>{lastQrResult.message}</span>
+            </div>
+          )}
+        </Card>
 
-              {colOrders.map((o) => {
-                const startIso = o.confirmed_at || o.created_at;
-                const elapsedSecs = Math.max(0, (nowMs - new Date(startIso).getTime()) / 1000);
-                const slaSecs = (o.estimated_prep_minutes + o.delayed_minutes) * 60;
-                const isOverdue = o.status !== "READY" && elapsedSecs > slaSecs;
-                return (
-                  <Card
-                    key={o.id}
-                    className={`p-4 space-y-3 ${
-                      o.is_priority
-                        ? "border-red-500 ring-2 ring-red-500/30 bg-red-50/30"
-                        : isOverdue
-                        ? "border-amber-500 ring-2 ring-amber-400/30"
-                        : o.status === "PLACED"
-                        ? "border-amber-400 ring-2 ring-amber-400/20"
-                        : ""
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-2xl font-black text-slate-900">{o.pickup_token_code || o.order_number}</span>
-                          {o.order_type === "event_bulk" && (
-                            <Badge tone="blue">EVENT BULK</Badge>
-                          )}
-                          {o.is_priority && (
-                            <Badge tone="red">
-                              <Star className="h-3 w-3 inline fill-current mr-0.5" /> RUSH
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="text-[11px] font-semibold text-slate-500">
-                          {o.order_number} • {o.counter_name}
-                        </div>
-                      </div>
-                      <div className="text-right space-y-1">
-                        <Badge tone={isOverdue ? "red" : "slate"}>
-                          <Clock className="h-3 w-3" /> {formatClockSeconds(elapsedSecs)}
-                        </Badge>
-                        {o.delayed_minutes > 0 && (
-                          <div className="text-[10px] font-bold text-red-600">+{o.delayed_minutes}m delay</div>
-                        )}
+        <div className="grid gap-4 lg:grid-cols-3">
+          {/* Unified Automated Kitchen Queue (2/3 width) */}
+          <div className="lg:col-span-2 rounded-2xl border border-slate-200 bg-slate-100/70 p-3 space-y-3 min-h-[420px]">
+            <div className="flex items-center justify-between px-1">
+              <h2 className="font-extrabold text-sm text-slate-900">
+                Active Kitchen Preparation Queue (Paid Orders)
+              </h2>
+              <Badge tone="amber">{kitchenQueueOrders.length}</Badge>
+            </div>
+            {kitchenQueueOrders.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-300 bg-white/70 py-14 text-center text-xs text-slate-500">
+                No paid orders waiting in kitchen preparation queue.
+              </div>
+            ) : (
+              <div className="grid gap-3 md:grid-cols-2">
+                {kitchenQueueOrders.map((o) => {
+                  const startIso = o.paid_at || o.confirmed_at || o.created_at;
+                  const elapsedSecs = Math.max(0, (syncedNowMs - new Date(startIso).getTime()) / 1000);
+                  const deadlineMs = o.prep_deadline_at
+                    ? new Date(o.prep_deadline_at).getTime()
+                    : new Date(startIso).getTime() + 30 * 60 * 1000;
+                  const remainingSecs = Math.max(0, Math.floor((deadlineMs - syncedNowMs) / 1000));
+                  const isDelayedOrder = Boolean(o.is_delayed) || remainingSecs <= 0;
+                  return (
+                    <Card
+                      key={o.id}
+                      className={`p-4 space-y-3 ${
+                        isDelayedOrder
+                          ? "border-red-500 ring-2 ring-red-500/30 bg-red-50/40"
+                          : o.is_priority
+                          ? "border-amber-500 ring-2 ring-amber-400/30 bg-amber-50/30"
+                          : "border-slate-200 bg-white"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
                         <div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              api
-                                .post(`/kitchen/orders/${o.id}/priority`, { is_priority: !o.is_priority })
-                                .then(() => refetch())
-                                .catch((err) => pushToast(getApiError(err), "error"))
-                            }
-                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                              o.is_priority ? "bg-red-100 text-red-700" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                            }`}
-                          >
-                            <Star className={`h-2.5 w-2.5 ${o.is_priority ? "fill-current" : ""}`} />
-                            {o.is_priority ? "Priority" : "Bump"}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5 border-y border-slate-100 py-2 text-xs">
-                      {o.items.map((it) => {
-                        const prepState = it.prep_status || "PENDING";
-                        return (
-                          <div key={it.id} className="space-y-0.5">
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="font-bold text-slate-900">
-                                {it.quantity}× {it.item_name} {it.variant_name ? `(${it.variant_name})` : ""}
-                              </div>
-                              {o.status !== "READY" && (
-                                <button
-                                  type="button"
-                                  onClick={() => cycleItemPrepStatus(it.id, prepState)}
-                                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold shrink-0 ${
-                                    prepState === "READY"
-                                      ? "bg-emerald-100 text-emerald-800"
-                                      : prepState === "PREPARING"
-                                      ? "bg-amber-100 text-amber-800"
-                                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                                  }`}
-                                  title="Click to cycle item prep status (PENDING → PREPARING → READY)"
-                                >
-                                  {prepState}
-                                </button>
-                              )}
-                            </div>
-                            {it.customizations.map((c) => (
-                              <div key={c.id} className="pl-3 text-slate-600">
-                                • {c.option_name}: {c.option_value}
-                              </div>
-                            ))}
-                            {it.special_instructions && (
-                              <div className="pl-3 font-semibold text-[#76010d]">Note: {it.special_instructions}</div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-3xl font-black tracking-tight text-slate-900 font-mono">
+                              {o.pickup_token_code || o.order_number}
+                            </span>
+                            {isDelayedOrder ? (
+                              <Badge tone="red">DELAYED</Badge>
+                            ) : (
+                              <Badge tone="amber">QUEUED</Badge>
+                            )}
+                            {o.is_priority && (
+                              <Badge tone="red">
+                                <Star className="h-3 w-3 inline fill-current mr-0.5" /> RUSH
+                              </Badge>
                             )}
                           </div>
-                        );
-                      })}
-                    </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-[#76010d]">
+                            <span className="rounded bg-[#fdedce] px-2 py-0.5 text-[#380106]">
+                              {o.counter_name || "Assigned Counter"}
+                            </span>
+                            <span className="text-slate-500 font-medium">{o.order_number}</span>
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-slate-500">
+                            Paid: {new Date(startIso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                          </div>
+                        </div>
+                        <div className="text-right space-y-1 shrink-0">
+                          <Badge tone={isDelayedOrder ? "red" : remainingSecs <= 300 ? "amber" : "slate"}>
+                            <Clock className="h-3 w-3" /> {isDelayedOrder ? "00:00" : formatClockSeconds(remainingSecs)} left
+                          </Badge>
+                          <div className="text-[10px] font-semibold text-slate-500">
+                            Elapsed: {formatClockSeconds(elapsedSecs)}
+                          </div>
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                api
+                                  .post(`/kitchen/orders/${o.id}/priority`, { is_priority: !o.is_priority })
+                                  .then(() => refetch())
+                                  .catch((err) => pushToast(getApiError(err), "error"))
+                              }
+                              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                o.is_priority ? "bg-red-100 text-red-700" : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                              }`}
+                            >
+                              <Star className={`h-2.5 w-2.5 ${o.is_priority ? "fill-current" : ""}`} />
+                              {o.is_priority ? "Priority" : "Bump"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
 
-                    <div className="flex flex-wrap gap-1.5">
-                      {o.status === "PLACED" && (
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          className="flex-1"
-                          onClick={() => act(`/kitchen/orders/${o.id}/accept`, `Accepted ${o.pickup_token_code}`)}
-                        >
-                          <BellRing className="h-3.5 w-3.5" /> Accept
-                        </Button>
-                      )}
-                      {o.status === "ACCEPTED" && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          className="flex-1"
-                          onClick={() =>
-                            act(`/kitchen/orders/${o.id}/start-preparing`, `Preparing ${o.pickup_token_code}`)
-                          }
-                        >
-                          <Flame className="h-3.5 w-3.5" /> Start Prep
-                        </Button>
-                      )}
-                      {o.status === "PREPARING" && (
-                        <Button
-                          size="sm"
-                          variant="success"
-                          className="flex-1"
-                          onClick={() => act(`/kitchen/orders/${o.id}/mark-ready`, `${o.pickup_token_code} marked READY!`)}
-                        >
-                          <Check className="h-3.5 w-3.5" /> Mark Ready
-                        </Button>
-                      )}
-                      {o.status !== "READY" && (
-                        <Button size="sm" variant="outline" onClick={() => setDelayModalOrder(o)}>
-                          Delay
-                        </Button>
-                      )}
-                      {(stations.length > 0 || kitchenStaff.length > 0) && o.status !== "READY" && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            setAssignOrderTarget(o);
-                            setAssignStationId(o.items.find((i) => i.station_id)?.station_id || "");
-                            setAssignStaffId("");
-                          }}
-                        >
-                          Assign
-                        </Button>
-                      )}
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        title="Download KOT ESC/POS Thermal Ticket"
-                        onClick={async () => {
-                          try {
-                            const stParam = stationId ? `&station_id=${stationId}` : "";
-                            const res = await api.get(`/printing/kitchen-ticket/${o.order_number}/escpos?width=80mm${stParam}`);
-                            pushToast(`KOT prepared (${res.data.item_count} items, ${res.data.byte_length} bytes)`, "success");
-                          } catch (err) {
-                            pushToast(getApiError(err, "KOT export failed"), "error");
-                          }
-                        }}
-                      >
-                        <Printer className="h-3.5 w-3.5" /> KOT
-                      </Button>
-                      {o.status === "PLACED" && (
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          onClick={() => setRejectOrderTarget(o)}
-                        >
-                          Reject
-                        </Button>
-                      )}
+                      <div className="flex items-start justify-between gap-3 border-y border-slate-100 py-2.5">
+                        <div className="space-y-1.5 text-xs flex-1">
+                          {o.items.map((it) => {
+                            const prepState = it.prep_status || "PENDING";
+                            return (
+                              <div key={it.id} className="space-y-0.5">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="font-bold text-slate-900">
+                                    {it.quantity}× {it.item_name} {it.variant_name ? `(${it.variant_name})` : ""}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => cycleItemPrepStatus(it.id, prepState)}
+                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold shrink-0 ${
+                                      prepState === "READY"
+                                        ? "bg-emerald-100 text-emerald-800"
+                                        : prepState === "PREPARING"
+                                        ? "bg-amber-100 text-amber-800"
+                                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                                    }`}
+                                    title="Click to toggle item prep state"
+                                  >
+                                    {prepState}
+                                  </button>
+                                </div>
+                                {it.customizations.map((c) => (
+                                  <div key={c.id} className="pl-3 text-slate-600">
+                                    • {c.option_name}: {c.option_value}
+                                  </div>
+                                ))}
+                                {it.special_instructions && (
+                                  <div className="pl-3 font-semibold text-[#76010d]">Note: {it.special_instructions}</div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        {o.kitchen_qr_payload && (
+                          <div className="flex flex-col items-center rounded-xl border border-slate-200 bg-white p-2 shrink-0">
+                            <QRCodeSVG value={o.kitchen_qr_payload} size={82} level="M" />
+                            <span className="mt-1 text-[9px] font-extrabold uppercase tracking-wide text-[#76010d]">
+                              Kitchen QR
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-[11px] font-semibold text-slate-500">
+                          Scan Kitchen QR to mark READY
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          <Button size="sm" variant="outline" onClick={() => setDelayModalOrder(o)}>
+                            Note Delay
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title="Download KOT ESC/POS Thermal Ticket"
+                            onClick={async () => {
+                              try {
+                                const stParam = stationId ? `&station_id=${stationId}` : "";
+                                const res = await api.get(`/printing/kitchen-ticket/${o.order_number}/escpos?width=80mm${stParam}`);
+                                pushToast(`KOT prepared (${res.data.item_count} items, ${res.data.byte_length} bytes)`, "success");
+                              } catch (err) {
+                                pushToast(getApiError(err, "KOT export failed"), "error");
+                              }
+                            }}
+                          >
+                            <Printer className="h-3.5 w-3.5" /> KOT
+                          </Button>
+                          {o.status === "PLACED" && (
+                            <Button size="sm" variant="danger" onClick={() => setRejectOrderTarget(o)}>
+                              Cancel
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    </Card>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Ready for Pickup Column (1/3 width) */}
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-3 space-y-3 min-h-[420px]">
+            <div className="flex items-center justify-between px-1">
+              <h2 className="font-extrabold text-sm text-emerald-900">Ready for Pickup</h2>
+              <Badge tone="green">{readyOrders.length}</Badge>
+            </div>
+            {readyOrders.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-emerald-200 bg-white/70 py-14 text-center text-xs text-slate-500">
+                No READY orders awaiting pickup scan.
+              </div>
+            ) : (
+              readyOrders.map((o) => {
+                const readyIso = o.ready_at || o.confirmed_at || o.created_at;
+                const waitingPickupSecs = Math.max(0, (syncedNowMs - new Date(readyIso).getTime()) / 1000);
+                return (
+                  <Card key={o.id} className="p-3.5 space-y-2 border-emerald-300 bg-white">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-2xl font-black font-mono text-slate-900">
+                            {o.pickup_token_code || o.order_number}
+                          </span>
+                          <Badge tone="green">READY</Badge>
+                        </div>
+                        <div className="text-[11px] font-bold text-[#76010d]">
+                          {o.counter_name} • {o.order_number}
+                        </div>
+                      </div>
+                      <Badge tone="slate">
+                        <Clock className="h-3 w-3" /> {formatClockSeconds(waitingPickupSecs)}
+                      </Badge>
+                    </div>
+                    <div className="text-xs text-slate-700 space-y-0.5">
+                      {o.items.map((it) => (
+                        <div key={it.id} className="font-semibold">
+                          {it.quantity}× {it.item_name} {it.variant_name ? `(${it.variant_name})` : ""}
+                        </div>
+                      ))}
                     </div>
                   </Card>
                 );
-              })}
-            </div>
-          );
-        })}
+              })
+            )}
+          </div>
+        </div>
       </div>
       )}
 

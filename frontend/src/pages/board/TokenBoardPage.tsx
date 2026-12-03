@@ -1,49 +1,53 @@
 import React, { memo, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Maximize2, Minimize2, Volume2, VolumeX } from "lucide-react";
+import { ArrowLeft, CheckCircle2, Clock, Maximize2, Minimize2, Volume2, VolumeX } from "lucide-react";
 import { api } from "../../api/client";
 import { useRealtimeSync } from "../../hooks/useRealtimeSync";
+import { useAppStore } from "../../store/useAppStore";
 import { isNetworkOfflineError, readOfflineCache, saveOfflineCache } from "../../utils/offlineSync";
-import type { Canteen, DigitalBoardResponse } from "../../types";
+import type { Canteen, PublicBoardTokenItem, PublicPickupBoardResponse } from "../../types";
 import { playOrderAlertChime } from "../../utils/notifications";
 import { BrandLogo } from "../../components/branding/BrandLogo";
-import { Badge, Button, Select } from "../../components/ui/Primitives";
+import { Button, Select } from "../../components/ui/Primitives";
 import { RealtimeStatusBadge } from "../../components/ui/RealtimeStatusBadge";
 
-const PreparingTokenCard = memo(({ t }: { t: any }) => (
-  <div className="rounded-2xl border border-slate-700/80 bg-slate-800/90 p-4 text-center">
-    <div className="text-4xl md:text-5xl font-black tracking-wider text-white font-mono">{t.token_code}</div>
-    <div className="mt-2 flex items-center justify-center gap-1.5">
-      <Badge tone={t.order_status === "PREPARING" ? "amber" : "slate"}>{t.order_status}</Badge>
-      {Boolean(t.delayed_minutes && t.delayed_minutes > 0) && <Badge tone="red">+{t.delayed_minutes}m</Badge>}
+const ReadyTokenTile = memo(({ t }: { t: PublicBoardTokenItem }) => (
+  <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-emerald-400/70 bg-emerald-900/65 px-5 py-6 text-center shadow-lg">
+    <div className="text-5xl md:text-6xl xl:text-7xl font-black tracking-wider text-white font-mono">
+      {t.token_code}
     </div>
-    <div className="mt-1.5 text-xs font-semibold text-slate-400">{t.counter_name}</div>
-  </div>
-));
-
-const ReadyTokenCard = memo(({ t, showCanteen }: { t: any; showCanteen: boolean }) => (
-  <div className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-400/60 bg-emerald-900/60 px-6 py-5 shadow-lg">
-    <div className="text-5xl md:text-6xl font-black tracking-wider text-white font-mono">{t.token_code}</div>
-    <div className="text-right">
-      <div className="text-xs font-bold uppercase tracking-wider text-emerald-300">Collect at</div>
-      <div className="text-lg md:text-xl font-extrabold text-white">{t.counter_name}</div>
-      {showCanteen && t.canteen_name && <div className="text-xs text-emerald-200/80">{t.canteen_name}</div>}
+    <div className="mt-2 rounded-full bg-emerald-400/20 px-3 py-0.5 text-xs font-extrabold uppercase tracking-wider text-emerald-200">
+      READY FOR PICKUP
     </div>
   </div>
 ));
 
-const CompletedTokenCard = memo(({ t }: { t: any }) => (
-  <div className="rounded-xl border border-slate-800 bg-slate-800/60 p-3 text-center">
-    <div className="text-2xl md:text-3xl font-black font-mono text-slate-200">{t.token_code}</div>
-    <div className="text-[11px] text-slate-400 mt-0.5 truncate">{t.counter_name}</div>
+const PreparingTokenPill = memo(({ t }: { t: PublicBoardTokenItem }) => (
+  <div className="rounded-xl border border-amber-500/30 bg-slate-800/90 px-3 py-2.5 text-center">
+    <div className="text-2xl md:text-3xl font-black tracking-wider text-white font-mono">{t.token_code}</div>
+    <div className="mt-0.5 truncate text-[11px] font-semibold text-amber-300/90">{t.counter_name}</div>
+  </div>
+));
+
+const CollectedTokenPill = memo(({ t }: { t: PublicBoardTokenItem }) => (
+  <div className="rounded-xl border border-slate-800 bg-slate-800/60 px-3 py-2 text-center">
+    <div className="text-xl md:text-2xl font-black font-mono text-slate-300">{t.token_code}</div>
+    <div className="truncate text-[10px] text-slate-400 mt-0.5">{t.counter_name}</div>
   </div>
 ));
 
 export const TokenBoardPage: React.FC = () => {
   const { canteenId: routeCanteenId } = useParams<{ canteenId?: string }>();
   const qc = useQueryClient();
-  const [selectedId, setSelectedId] = useState(routeCanteenId || "all");
+  const { user, accessToken } = useAppStore();
+  const isStaff = Boolean(
+    accessToken &&
+      user?.roles?.some((r) =>
+        ["super_admin", "college_admin", "canteen_manager", "kitchen_staff", "pickup_staff", "cashier"].includes(r)
+      )
+  );
+  const [selectedId, setSelectedId] = useState(routeCanteenId || "");
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [latestReadyBanner, setLatestReadyBanner] = useState<string | null>(null);
@@ -64,45 +68,48 @@ export const TokenBoardPage: React.FC = () => {
     queryFn: async () => (await api.get("/canteens")).data,
   });
 
-  const activeScope = selectedId || routeCanteenId || "all";
+  // Default public cafeteria TV display to Main Canteen (Counter 1 & Counter 2 side-by-side)
+  useEffect(() => {
+    if (!routeCanteenId && !selectedId && canteens.length > 0) {
+      const main = canteens.find((c) => c.slug === "main-canteen") || canteens[0];
+      if (main) setSelectedId(main.id);
+    }
+  }, [routeCanteenId, selectedId, canteens]);
 
-  const boardEndpoint = activeScope === "all" ? "/pickup/board" : `/pickup/board/${activeScope}`;
+  const activeScope = selectedId || routeCanteenId || "all";
+  const publicBoardEndpoint =
+    activeScope === "all" ? "/pickup/public-board" : `/pickup/public-board?canteen_id=${activeScope}`;
   const ssePath =
     activeScope === "all" ? "/realtime/board/stream" : `/realtime/board/stream?canteen_id=${activeScope}`;
   const wsPath = activeScope === "all" ? "/ws/board/all" : `/ws/board/${activeScope}`;
 
-  const { status: syncStatus, lastSyncedAt } = useRealtimeSync<DigitalBoardResponse>({
-    enabled: Boolean(activeScope),
+  // Staff screens with a valid token optionally get push invalidation; unauthenticated cafeteria TVs
+  // use CDN-cached ETag polling with zero 401 overhead.
+  const { status: syncStatus, lastSyncedAt } = useRealtimeSync<any>({
+    enabled: Boolean(activeScope && isStaff),
     ssePath,
     wsPath,
-    queryKeys: [["digital-board", activeScope]],
-    onSnapshot: (snapshot) => {
-      if (snapshot?.version && snapshot.version === lastCachedVerRef.current) {
-        return;
-      }
-      if (snapshot?.version) {
-        lastCachedVerRef.current = snapshot.version;
-        saveOfflineCache(`digital-board:${activeScope}`, snapshot);
-      }
-      qc.setQueryData(["digital-board", activeScope], snapshot);
+    queryKeys: [["public-pickup-board", activeScope]],
+    onSnapshot: () => {
+      qc.invalidateQueries({ queryKey: ["public-pickup-board", activeScope] });
     },
   });
 
-  const { data: board, isLoading: boardLoading, isError: boardError, dataUpdatedAt } = useQuery<DigitalBoardResponse>({
-    queryKey: ["digital-board", activeScope],
+  const { data: board, isLoading: boardLoading, isError: boardError, dataUpdatedAt } = useQuery<PublicPickupBoardResponse>({
+    queryKey: ["public-pickup-board", activeScope],
     enabled: Boolean(activeScope),
     queryFn: async () => {
       try {
-        const res = await api.get<DigitalBoardResponse>(boardEndpoint);
+        const res = await api.get<PublicPickupBoardResponse>(publicBoardEndpoint);
         const live = res.data;
         if (live?.version && live.version !== lastCachedVerRef.current) {
           lastCachedVerRef.current = live.version;
-          saveOfflineCache(`digital-board:${activeScope}`, live);
+          saveOfflineCache(`public-pickup-board:${activeScope}`, live);
         }
         return live;
       } catch (err) {
         if (isNetworkOfflineError(err)) {
-          const cached = readOfflineCache<DigitalBoardResponse>(`digital-board:${activeScope}`);
+          const cached = readOfflineCache<PublicPickupBoardResponse>(`public-pickup-board:${activeScope}`);
           if (cached) return cached.data;
         }
         throw err;
@@ -110,13 +117,12 @@ export const TokenBoardPage: React.FC = () => {
     },
     staleTime: 1500,
     retry: false,
-    // Instant push updates via SSE when live (15s safety reconciliation); 5s Edge-cached fallback if SSE drops.
     refetchInterval: () =>
       typeof navigator !== "undefined" && navigator.onLine === false
         ? false
-        : syncStatus === "live"
-        ? 15000
-        : 5000,
+        : isStaff && syncStatus === "live"
+        ? 10000
+        : 3000,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
@@ -127,7 +133,9 @@ export const TokenBoardPage: React.FC = () => {
       ? new Date(dataUpdatedAt)
       : lastSyncedAt;
   const displaySyncStatus =
-    syncStatus !== "offline" && dataUpdatedAt > 0 && Date.now() - dataUpdatedAt < 4000
+    typeof navigator !== "undefined" && navigator.onLine === false
+      ? "offline"
+      : dataUpdatedAt > 0 && Date.now() - dataUpdatedAt < 8000
       ? "live"
       : syncStatus;
 
@@ -146,14 +154,14 @@ export const TokenBoardPage: React.FC = () => {
     if (!board?.ready_for_pickup) return;
     if (!seededReadyRef.current) {
       for (const t of board.ready_for_pickup) {
-        announcedTokens.current.add(`${t.order_id || t.token_code}:${t.token_code}`);
+        announcedTokens.current.add(`${t.counter_code}:${t.token_code}`);
       }
       seededReadyRef.current = true;
       return;
     }
 
     for (const t of board.ready_for_pickup) {
-      const announceKey = `${t.order_id || t.token_code}:${t.token_code}`;
+      const announceKey = `${t.counter_code}:${t.token_code}`;
       if (!announcedTokens.current.has(announceKey)) {
         announcedTokens.current.add(announceKey);
         setLatestReadyBanner(`NOW READY • Token ${t.token_code} at ${t.counter_name}`);
@@ -188,11 +196,14 @@ export const TokenBoardPage: React.FC = () => {
     }
   };
 
+  const counterColumns = board?.counters || [];
+
   return (
     <div
       ref={containerRef}
       className="min-h-screen bg-slate-950 text-white p-4 md:p-6 flex flex-col gap-5"
     >
+      {/* Top TV Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div className="flex items-center gap-4">
           <Link to="/" className="rounded-xl bg-slate-800 p-2 text-slate-300 hover:text-white" title="Exit Display">
@@ -202,15 +213,15 @@ export const TokenBoardPage: React.FC = () => {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-bold uppercase tracking-widest text-[#fdedce]">
-                COLLEGEBITES PICKUP DISPLAY
+                CAFETERIA PICKUP DISPLAY • PUBLIC TOKEN BOARD
               </span>
               <RealtimeStatusBadge status={displaySyncStatus} lastSyncedAt={effectiveSyncedAt} darkSurface />
               <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300">
-                {syncStatus === "live" ? "Live Push + 15s Safety Sync" : syncStatus === "offline" ? "Offline Cache" : "Fallback Sync: 5s"}
+                {board?.ready_for_pickup?.length || 0} READY • {board?.now_preparing?.length || 0} PREPARING
               </span>
             </div>
             <h1 className="text-2xl md:text-4xl font-black tracking-tight">
-              {board?.canteen_name || "All Campus Canteens"}
+              {board?.canteen_name || "CollegeBites Cafeteria"}
             </h1>
           </div>
         </div>
@@ -222,7 +233,7 @@ export const TokenBoardPage: React.FC = () => {
             className="w-60 bg-slate-900 border-slate-700 text-white"
             aria-label="Select Pickup Display Canteen"
           >
-            <option value="all">All Campus Canteens (Live)</option>
+            <option value="all">All Cafeteria Counters (Live)</option>
             {canteens.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
@@ -249,12 +260,7 @@ export const TokenBoardPage: React.FC = () => {
             {voiceEnabled ? "Voice ON" : "Voice OFF"}
           </Button>
 
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={toggleFullscreen}
-            title="Toggle Fullscreen TV Mode"
-          >
+          <Button variant="secondary" size="sm" onClick={toggleFullscreen} title="Toggle Fullscreen TV Mode">
             {isFullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
             {isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
           </Button>
@@ -263,90 +269,119 @@ export const TokenBoardPage: React.FC = () => {
 
       {boardError && !board && (
         <div className="rounded-2xl border border-red-500/50 bg-red-950/60 px-5 py-3 text-sm text-red-200">
-          Unable to load live pickup board from server. Retrying automatically...
+          Unable to load live pickup display from server. Retrying automatically...
         </div>
       )}
       {boardLoading && !board && (
         <div className="rounded-2xl border border-slate-800 bg-slate-900/60 px-5 py-3 text-sm text-slate-300">
-          Connecting to live pickup token board...
+          Connecting to live cafeteria pickup display...
         </div>
       )}
 
       {latestReadyBanner && (
-        <div className="rounded-2xl border border-emerald-400 bg-emerald-600/90 px-6 py-3 text-center text-lg md:text-2xl font-black tracking-wide text-white shadow-lg animate-pulse">
+        <div className="rounded-2xl border-2 border-emerald-400 bg-emerald-600/95 px-6 py-4 text-center text-xl md:text-3xl font-black tracking-wide text-white shadow-xl animate-pulse">
           {latestReadyBanner}
         </div>
       )}
 
-      {/* Strictly 3 Public Display Sections — Zero Customer PII or Payment Data */}
-      <div className="grid flex-1 gap-5 lg:grid-cols-12">
-        {/* 1. NOW PREPARING */}
+      {/* PRIMARY DUAL-COUNTER READY FOR PICKUP DISPLAY (Strictly Zero PII) */}
+      <div
+        className={`grid flex-1 gap-5 ${
+          counterColumns.length <= 2 ? "md:grid-cols-2" : "md:grid-cols-2 xl:grid-cols-3"
+        }`}
+      >
+        {counterColumns.map((col, idx) => (
+          <section
+            key={`${col.canteen_name}:${col.counter_code}`}
+            aria-label={`${col.counter_name} Ready Tokens`}
+            className={`rounded-3xl border-2 p-5 flex flex-col ${
+              idx % 2 === 0
+                ? "border-emerald-500/60 bg-emerald-950/35"
+                : "border-sky-400/60 bg-sky-950/30"
+            }`}
+          >
+            <div className="mb-4 flex items-center justify-between gap-2 border-b border-white/10 pb-3">
+              <div>
+                <div className="text-xs font-extrabold uppercase tracking-widest text-emerald-300">
+                  COLLECT AT {col.counter_code}
+                </div>
+                <h2 className="text-2xl md:text-3xl font-black tracking-tight text-white">
+                  {col.counter_name}
+                </h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="rounded-full bg-emerald-500/20 border border-emerald-400/40 px-3.5 py-1 text-sm font-black text-emerald-200">
+                  {col.ready_tokens.length} READY
+                </span>
+                <span className="rounded-full bg-amber-500/15 border border-amber-400/30 px-2.5 py-1 text-xs font-bold text-amber-200">
+                  {col.preparing_count} In Queue
+                </span>
+              </div>
+            </div>
+
+            {col.ready_tokens.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/15 p-10 text-center text-sm text-slate-400">
+                <CheckCircle2 className="h-8 w-8 mb-2 text-slate-600" />
+                No READY tokens waiting at {col.counter_name} right now.
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 lg:grid-cols-2 xl:grid-cols-3 gap-4 content-start">
+                {col.ready_tokens.map((t) => (
+                  <ReadyTokenTile key={`${col.counter_code}:${t.token_code}`} t={t} />
+                ))}
+              </div>
+            )}
+          </section>
+        ))}
+      </div>
+
+      {/* BOTTOM STRIPS: IN KITCHEN QUEUE & RECENTLY COLLECTED */}
+      <div className="grid gap-5 lg:grid-cols-12">
         <section
-          aria-label="Now Preparing Tokens"
-          className="lg:col-span-4 rounded-3xl border border-amber-500/30 bg-slate-900/80 p-5 flex flex-col"
+          aria-label="In Kitchen Queue Tokens"
+          className="lg:col-span-7 rounded-2xl border border-amber-500/30 bg-slate-900/80 p-4"
         >
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-xl md:text-2xl font-black tracking-wide text-amber-400">NOW PREPARING</h2>
-            <span className="rounded-full bg-amber-500/20 px-3 py-1 text-sm font-bold text-amber-300">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="flex items-center gap-2 text-sm md:text-base font-black uppercase tracking-wider text-amber-400">
+              <Clock className="h-4 w-4" /> Preparing in Kitchen
+            </h3>
+            <span className="rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-bold text-amber-300">
               {board?.now_preparing?.length || 0}
             </span>
           </div>
           {!board?.now_preparing?.length ? (
-            <div className="flex-1 flex items-center justify-center rounded-2xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-400">
+            <div className="rounded-xl border border-dashed border-slate-800 py-5 text-center text-xs text-slate-500">
               No tokens currently being prepared.
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 gap-3.5 content-start">
-              {board.now_preparing.map((t) => (
-                <PreparingTokenCard key={t.order_id || t.token_code} t={t} />
+            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+              {board.now_preparing.slice(0, 18).map((t) => (
+                <PreparingTokenPill key={`prep:${t.counter_code}:${t.token_code}`} t={t} />
               ))}
             </div>
           )}
         </section>
 
-        {/* 2. READY FOR PICKUP */}
         <section
-          aria-label="Ready for Pickup Tokens"
-          className="lg:col-span-5 rounded-3xl border border-emerald-500/50 bg-emerald-950/35 p-5 flex flex-col"
+          aria-label="Recently Collected Tokens"
+          className="lg:col-span-5 rounded-2xl border border-slate-800 bg-slate-900/60 p-4"
         >
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-xl md:text-2xl font-black tracking-wide text-emerald-400">READY FOR PICKUP</h2>
-            <span className="rounded-full bg-emerald-500/20 px-3 py-1 text-sm font-bold text-emerald-300">
-              {board?.ready_for_pickup?.length || 0}
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-sm md:text-base font-black uppercase tracking-wider text-slate-300">
+              Recently Collected
+            </h3>
+            <span className="rounded-full bg-slate-800 px-2.5 py-0.5 text-xs font-bold text-slate-300">
+              {board?.recently_collected?.length || 0}
             </span>
           </div>
-          {!board?.ready_for_pickup?.length ? (
-            <div className="flex-1 flex items-center justify-center rounded-2xl border border-dashed border-emerald-800/60 p-8 text-center text-sm text-emerald-200/70">
-              No tokens waiting at pickup counters right now.
+          {!board?.recently_collected?.length ? (
+            <div className="rounded-xl border border-dashed border-slate-800 py-5 text-center text-xs text-slate-500">
+              Collected tokens appear here briefly after pickup scan.
             </div>
           ) : (
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 content-start">
-              {board.ready_for_pickup.map((t) => (
-                <ReadyTokenCard key={t.order_id || t.token_code} t={t} showCanteen={activeScope === "all"} />
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* 3. RECENTLY COMPLETED */}
-        <section
-          aria-label="Recently Completed Tokens"
-          className="lg:col-span-3 rounded-3xl border border-slate-800 bg-slate-900/60 p-5 flex flex-col"
-        >
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-xl md:text-2xl font-black tracking-wide text-slate-300">RECENTLY COMPLETED</h2>
-            <span className="rounded-full bg-slate-800 px-3 py-1 text-sm font-bold text-slate-300">
-              {board?.recently_completed?.length || 0}
-            </span>
-          </div>
-          {!board?.recently_completed?.length ? (
-            <div className="flex-1 flex items-center justify-center rounded-2xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-500">
-              Completed tokens will appear here after collection.
-            </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-3 content-start">
-              {board.recently_completed.map((t) => (
-                <CompletedTokenCard key={t.order_id || t.token_code} t={t} />
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+              {board.recently_collected.slice(0, 12).map((t) => (
+                <CollectedTokenPill key={`col:${t.counter_code}:${t.token_code}`} t={t} />
               ))}
             </div>
           )}

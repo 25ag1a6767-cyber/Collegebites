@@ -1,9 +1,10 @@
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional
+import threading
+from typing import Any, Optional
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import func, inspect as sa_inspect, or_, select, union
+from sqlalchemy import func, inspect as sa_inspect, or_, select, text, union, update
 from sqlalchemy.orm import Session
 
 from app.core.cache import NS_QUEUE, cache_manager, invalidate_board_and_queue
@@ -12,7 +13,7 @@ from app.core.time_utils import now_college, today_college
 from app.models.auth import StaffProfile, User
 from app.models.college import Canteen, CollegeHoliday, Counter, Kitchen
 from app.models.menu import FoodItem
-from app.models.order import Order, OrderItem, PickupSlot
+from app.models.order import Order, OrderItem, OrderStatusHistory, PickupSlot
 from app.models.payment import PickupToken
 from app.models.staff import StaffAttendance
 from app.services.audit_service import record_audit_log
@@ -21,6 +22,10 @@ from app.websockets import emit_order_event_sync
 
 ACTIVE_QUEUE_WAITING_STATUSES = ("PAYMENT_CONFIRMED", "PLACED", "ACCEPTED", "PREPARING")
 ACTIVE_COUNTER_LOAD_STATUSES = ("PAYMENT_CONFIRMED", "PLACED", "ACCEPTED", "PREPARING")
+PREP_SLA_MINUTES = 30
+WARNING_10_THRESHOLD_SECONDS = 600
+WARNING_5_THRESHOLD_SECONDS = 300
+_COUNTER_ASSIGN_THREAD_LOCK = threading.Lock()
 
 
 def _queue_sort_key(order: Order) -> tuple:
@@ -76,6 +81,13 @@ def _canteen_avg_prep_minutes(db: Session, canteen_id: UUID, default_prep: float
     return val
 
 
+def _queue_service_window_start_utc() -> datetime:
+    """Start of current college service day (with 4h midnight buffer) so old-day orders never pollute active queues."""
+    local_now = now_college()
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=4)
+    return day_start.astimezone(timezone.utc)
+
+
 def compute_order_queue_metrics_map(
     db: Session,
     orders: list[Order],
@@ -93,38 +105,66 @@ def compute_order_queue_metrics_map(
         return {}
 
     now = datetime.now(timezone.utc)
-    waiting_canteen_ids = list({o.canteen_id for o in orders if o.status in ACTIVE_QUEUE_WAITING_STATUSES})
-    if precomputed_canteens is not None:
-        canteens = precomputed_canteens
-    else:
-        canteens = (
-            {c.id: c for c in db.scalars(select(Canteen).where(Canteen.id.in_(waiting_canteen_ids))).all()}
-            if waiting_canteen_ids
-            else {}
-        )
-
-    waiting_by_canteen: dict[UUID, list[Order]] = {}
-    if waiting_canteen_ids:
-        if precomputed_waiting_by_canteen is not None:
-            for cid in waiting_canteen_ids:
-                waiting_by_canteen[cid] = sorted(precomputed_waiting_by_canteen.get(cid, []), key=_queue_sort_key)
-        else:
-            all_waiting = db.scalars(
-                select(Order).where(
-                    Order.canteen_id.in_(waiting_canteen_ids),
-                    Order.status.in_(ACTIVE_QUEUE_WAITING_STATUSES),
-                )
-            ).all()
-            for wo in all_waiting:
-                waiting_by_canteen.setdefault(wo.canteen_id, []).append(wo)
-            for cid in waiting_by_canteen:
-                waiting_by_canteen[cid].sort(key=_queue_sort_key)
+    waiting_orders_by_cid: dict[UUID, list[UUID]] = {}
+    for o in orders:
+        if o.status in ACTIVE_QUEUE_WAITING_STATUSES:
+            waiting_orders_by_cid.setdefault(o.canteen_id, []).append(o.id)
+    waiting_canteen_ids = list(waiting_orders_by_cid.keys())
 
     pos_lookup: dict[UUID, tuple[int, int, int, int, int]] = {}
     staff_cache: dict[UUID, int] = dict(precomputed_staff_counts or {})
     avg_prep_cache: dict[UUID, float] = dict(precomputed_avg_prep or {})
     active_counter_counts: dict[UUID, int] = dict(precomputed_active_counter_counts or {})
     canteen_open_map: dict[UUID, bool] = {}
+
+    uncached_canteen_ids: list[UUID] = []
+    if precomputed_waiting_by_canteen is None:
+        for cid in waiting_canteen_ids:
+            hit, snap = cache_manager.get_json(f"{NS_QUEUE}:{cid}", "qmetrics_snap", l1_ttl=2.0)
+            if hit and isinstance(snap, dict):
+                snap_pos = snap.get("pos") or {}
+                if all(str(oid) in snap_pos for oid in waiting_orders_by_cid[cid]):
+                    for oid_s, vals in snap_pos.items():
+                        v5 = int(vals[5]) if len(vals) > 5 else 0
+                        v6 = int(vals[6]) if len(vals) > 6 else 0
+                        pos_lookup[UUID(oid_s)] = (int(vals[0]), int(vals[1]), int(vals[2]), int(vals[3]), int(vals[4]), v5, v6)
+                    staff_cache[cid] = int(snap.get("staff", 1))
+                    avg_prep_cache[cid] = float(snap.get("avg_prep", 10.0))
+                    active_counter_counts[cid] = int(snap.get("active_counters", 1))
+                    canteen_open_map[cid] = bool(snap.get("is_open", True))
+                    continue
+            uncached_canteen_ids.append(cid)
+    else:
+        uncached_canteen_ids = list(waiting_canteen_ids)
+
+    if precomputed_canteens is not None:
+        canteens = precomputed_canteens
+    else:
+        canteens = (
+            {c.id: c for c in db.scalars(select(Canteen).where(Canteen.id.in_(uncached_canteen_ids))).all()}
+            if uncached_canteen_ids
+            else {}
+        )
+
+    waiting_by_canteen: dict[UUID, list[Order]] = {}
+    if uncached_canteen_ids:
+        if precomputed_waiting_by_canteen is not None:
+            for cid in uncached_canteen_ids:
+                waiting_by_canteen[cid] = sorted(precomputed_waiting_by_canteen.get(cid, []), key=_queue_sort_key)
+        else:
+            service_window_start = _queue_service_window_start_utc()
+            all_waiting = db.scalars(
+                select(Order).where(
+                    Order.canteen_id.in_(uncached_canteen_ids),
+                    Order.payment_status == "CONFIRMED",
+                    Order.status.in_(ACTIVE_QUEUE_WAITING_STATUSES),
+                    Order.created_at >= service_window_start,
+                )
+            ).all()
+            for wo in all_waiting:
+                waiting_by_canteen.setdefault(wo.canteen_id, []).append(wo)
+            for cid in waiting_by_canteen:
+                waiting_by_canteen[cid].sort(key=_queue_sort_key)
 
     all_waiting_ids = [wo.id for q_list in waiting_by_canteen.values() for wo in q_list]
     waiting_item_units: dict[UUID, int] = dict(precomputed_item_units or {})
@@ -141,7 +181,7 @@ def compute_order_queue_metrics_map(
         ).all():
             waiting_item_units[oid] = int(qty_sum or 1)
 
-    missing_counter_cids = [cid for cid in waiting_canteen_ids if cid not in active_counter_counts]
+    missing_counter_cids = [cid for cid in uncached_canteen_ids if cid not in active_counter_counts]
     if missing_counter_cids:
         for cid_cnt, cnt_num in db.execute(
             select(Counter.canteen_id, func.count(Counter.id))
@@ -176,12 +216,21 @@ def compute_order_queue_metrics_map(
         counter_ranks: dict[UUID, int] = {}
         counter_ahead_units: dict[UUID, int] = {}
         counter_ahead_delays: dict[UUID, int] = {}
+        counter_total_units: dict[UUID, int] = {}
+        counter_total_prep: dict[UUID, int] = {}
+        for wo in q_list:
+            if wo.counter_id:
+                u = max(1, waiting_item_units.get(wo.id, 1))
+                counter_total_units[wo.counter_id] = counter_total_units.get(wo.counter_id, 0) + u
+                counter_total_prep[wo.counter_id] = counter_total_prep.get(wo.counter_id, 0) + int(wo.estimated_prep_minutes or 12)
         for idx, wo in enumerate(q_list, start=1):
             c_pos = counter_ranks.get(wo.counter_id, 0) + 1
             counter_ranks[wo.counter_id] = c_pos
             ahead_u = counter_ahead_units.get(wo.counter_id, 0)
             ahead_d = counter_ahead_delays.get(wo.counter_id, 0)
-            pos_lookup[wo.id] = (idx, idx - 1, c_pos, ahead_u, ahead_d)
+            tot_u = counter_total_units.get(wo.counter_id, 0)
+            tot_wl = counter_total_prep.get(wo.counter_id, 0) + (tot_u * 2)
+            pos_lookup[wo.id] = (idx, idx - 1, c_pos, ahead_u, ahead_d, tot_u, tot_wl)
             counter_ahead_units[wo.counter_id] = ahead_u + max(1, waiting_item_units.get(wo.id, 1))
             counter_ahead_delays[wo.counter_id] = ahead_d + max(0, int(wo.delayed_minutes or 0))
         if cid not in staff_cache:
@@ -214,6 +263,21 @@ def compute_order_queue_metrics_map(
         else:
             canteen_open_map[cid] = True
 
+        if precomputed_waiting_by_canteen is None:
+            cache_manager.set_json(
+                f"{NS_QUEUE}:{cid}",
+                "qmetrics_snap",
+                {
+                    "pos": {str(wo.id): list(pos_lookup[wo.id]) for wo in q_list if wo.id in pos_lookup},
+                    "staff": staff_cache[cid],
+                    "avg_prep": avg_prep_cache[cid],
+                    "active_counters": active_counter_counts.get(cid, 1),
+                    "is_open": canteen_open_map[cid],
+                },
+                ttl_seconds=3,
+                l1_ttl=2.0,
+            )
+
     metrics: dict[UUID, dict] = {}
     for o in orders:
         if o.status == "READY":
@@ -239,7 +303,10 @@ def compute_order_queue_metrics_map(
             }
             continue
 
-        q_pos, ahead_total, cnt_pos, ahead_units, ahead_delays = pos_lookup.get(o.id, (1, 0, 1, 0, 0))
+        q_tuple = pos_lookup.get(o.id, (1, 0, 1, 0, 0, 0, 0))
+        q_pos, ahead_total, cnt_pos, ahead_units, ahead_delays = q_tuple[:5]
+        cnt_active_units = q_tuple[5] if len(q_tuple) > 5 else 0
+        cnt_workload_mins = q_tuple[6] if len(q_tuple) > 6 else 0
         cnt_ahead = max(0, cnt_pos - 1)
         staff_cnt = staff_cache.get(o.canteen_id, 1)
         cnt_active_counters = max(1, active_counter_counts.get(o.canteen_id, 1))
@@ -262,15 +329,284 @@ def compute_order_queue_metrics_map(
         dynamic_wait = max(1, int(self_rem + queue_delay))
 
         metrics[o.id] = {
-            "queue_position": q_pos,
-            "orders_ahead_count": ahead_total,
+            "queue_position": cnt_pos,
+            "orders_ahead_count": cnt_ahead,
             "counter_queue_position": cnt_pos,
+            "counter_active_item_units": cnt_active_units,
+            "counter_workload_minutes": cnt_workload_mins,
             "dynamic_wait_minutes": dynamic_wait if wait_avail else None,
             "waiting_time_available": wait_avail,
             "waiting_time_message": None if wait_avail else "Waiting time currently unavailable.",
             "last_updated_at": now,
         }
     return metrics
+
+
+def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def compute_order_sla_snapshot(order: Order, *, now: Optional[datetime] = None) -> dict:
+    """Compute authoritative server-time countdown & warning state for an order."""
+    cur = _as_utc(now) or datetime.now(timezone.utc)
+    paid_at = _as_utc(order.confirmed_at)
+    deadline = _as_utc(order.prep_deadline_at)
+    if deadline is None and order.payment_status == "CONFIRMED":
+        anchor = paid_at or _as_utc(order.created_at) or cur
+        deadline = anchor + timedelta(minutes=PREP_SLA_MINUTES)
+
+    if order.status in ("READY", "COMPLETED", "CANCELLED", "REJECTED", "PAYMENT_FAILED") or order.payment_status != "CONFIRMED":
+        remaining_seconds = 0 if order.status in ("READY", "COMPLETED") else None
+        warning_stage = "delayed" if (order.is_delayed and order.status not in ("COMPLETED", "CANCELLED", "REJECTED")) else None
+        return {
+            "server_time": cur,
+            "paid_at": paid_at,
+            "prep_deadline_at": deadline,
+            "remaining_seconds": remaining_seconds,
+            "is_delayed": bool(order.is_delayed),
+            "delayed_at": _as_utc(order.delayed_at),
+            "warning_stage": warning_stage,
+        }
+
+    remaining_seconds = max(0, int((deadline - cur).total_seconds())) if deadline else 0
+    is_delayed = bool(order.is_delayed) or remaining_seconds <= 0
+    if is_delayed:
+        warning_stage = "delayed"
+    elif remaining_seconds <= WARNING_5_THRESHOLD_SECONDS:
+        warning_stage = "warning_5m"
+    elif remaining_seconds <= WARNING_10_THRESHOLD_SECONDS:
+        warning_stage = "warning_10m"
+    else:
+        warning_stage = None
+
+    return {
+        "server_time": cur,
+        "paid_at": paid_at,
+        "prep_deadline_at": deadline,
+        "remaining_seconds": remaining_seconds,
+        "is_delayed": is_delayed,
+        "delayed_at": _as_utc(order.delayed_at) or (cur if is_delayed else None),
+        "warning_stage": warning_stage,
+    }
+
+
+def evaluate_order_sla_and_warnings(
+    db: Session,
+    orders: list[Order],
+    *,
+    now: Optional[datetime] = None,
+    emit_notifications: bool = True,
+) -> int:
+    """
+    Idempotently evaluate 30-minute SLA countdown thresholds (10m warning, 5m warning, 0m DELAYED)
+    for active confirmed orders using atomic compare-and-set DB updates so concurrent tabs, polls,
+    or serverless instances trigger each threshold at most once per order.
+    """
+    cur = _as_utc(now) or datetime.now(timezone.utc)
+    active_orders = [
+        o
+        for o in orders
+        if o.payment_status == "CONFIRMED" and o.status in ACTIVE_QUEUE_WAITING_STATUSES
+    ]
+    if not active_orders:
+        return 0
+
+    triggered = 0
+    needs_commit = False
+
+    for o in active_orders:
+        paid_at = _as_utc(o.confirmed_at) or _as_utc(o.created_at) or cur
+        deadline = _as_utc(o.prep_deadline_at)
+        if deadline is None:
+            deadline = paid_at + timedelta(minutes=PREP_SLA_MINUTES)
+            res_dl = db.execute(
+                update(Order)
+                .where(Order.id == o.id, Order.prep_deadline_at.is_(None))
+                .values(prep_deadline_at=deadline)
+            )
+            if (res_dl.rowcount or 0) > 0:
+                o.prep_deadline_at = deadline
+                needs_commit = True
+
+        remaining_secs = (deadline - cur).total_seconds()
+        if remaining_secs > WARNING_10_THRESHOLD_SECONDS:
+            continue
+
+        # 1. Crossed 00:00 -> mark DELAYED once (never changes active queue membership or QR validity)
+        if remaining_secs <= 0:
+            if not o.is_delayed or o.delay_notified_at is None:
+                res = db.execute(
+                    update(Order)
+                    .where(
+                        Order.id == o.id,
+                        Order.status.in_(ACTIVE_QUEUE_WAITING_STATUSES),
+                        Order.delay_notified_at.is_(None),
+                    )
+                    .values(
+                        is_delayed=True,
+                        delayed_at=func.coalesce(Order.delayed_at, cur),
+                        delay_notified_at=cur,
+                        warning_10_sent_at=func.coalesce(Order.warning_10_sent_at, cur),
+                        warning_5_sent_at=func.coalesce(Order.warning_5_sent_at, cur),
+                        delay_reason=func.coalesce(
+                            Order.delay_reason,
+                            "Preparation exceeded 30-minute target; marked DELAYED",
+                        ),
+                    )
+                )
+                if (res.rowcount or 0) > 0:
+                    o.is_delayed = True
+                    o.delayed_at = o.delayed_at or cur
+                    o.delay_notified_at = cur
+                    o.warning_10_sent_at = o.warning_10_sent_at or cur
+                    o.warning_5_sent_at = o.warning_5_sent_at or cur
+                    if not o.delay_reason:
+                        o.delay_reason = "Preparation exceeded 30-minute target; marked DELAYED"
+                    db.add(
+                        OrderStatusHistory(
+                            order_id=o.id,
+                            from_status=o.status,
+                            to_status=o.status,
+                            reason="Preparation exceeded 30-minute target; marked DELAYED",
+                            metadata_json={"event": "delay_threshold_reached", "prep_deadline_at": deadline.isoformat()},
+                        )
+                    )
+                    if emit_notifications:
+                        try:
+                            from app.services.notification_service import notify_order_sla_delayed
+
+                            notify_order_sla_delayed(db, o)
+                        except Exception:
+                            pass
+                    triggered += 1
+                    needs_commit = True
+            continue
+
+        # 2. Crossed 05:00 remaining -> trigger 5m urgent warning once (silently close 10m if skipped offline)
+        if remaining_secs <= WARNING_5_THRESHOLD_SECONDS:
+            if o.warning_5_sent_at is None:
+                res = db.execute(
+                    update(Order)
+                    .where(
+                        Order.id == o.id,
+                        Order.status.in_(ACTIVE_QUEUE_WAITING_STATUSES),
+                        Order.warning_5_sent_at.is_(None),
+                    )
+                    .values(
+                        warning_10_sent_at=func.coalesce(Order.warning_10_sent_at, cur),
+                        warning_5_sent_at=cur,
+                    )
+                )
+                if (res.rowcount or 0) > 0:
+                    o.warning_10_sent_at = o.warning_10_sent_at or cur
+                    o.warning_5_sent_at = cur
+                    db.add(
+                        OrderStatusHistory(
+                            order_id=o.id,
+                            from_status=o.status,
+                            to_status=o.status,
+                            reason="5-minute preparation warning sent",
+                            metadata_json={"event": "warning_5m_sent", "remaining_seconds": int(remaining_secs)},
+                        )
+                    )
+                    if emit_notifications:
+                        try:
+                            from app.services.notification_service import notify_order_prep_warning
+
+                            notify_order_prep_warning(db, o, minutes_left=5)
+                        except Exception:
+                            pass
+                    triggered += 1
+                    needs_commit = True
+            continue
+
+        # 3. Crossed 10:00 remaining -> trigger 10m warning once
+        if o.warning_10_sent_at is None:
+            res = db.execute(
+                update(Order)
+                .where(
+                    Order.id == o.id,
+                    Order.status.in_(ACTIVE_QUEUE_WAITING_STATUSES),
+                    Order.warning_10_sent_at.is_(None),
+                )
+                .values(warning_10_sent_at=cur)
+            )
+            if (res.rowcount or 0) > 0:
+                o.warning_10_sent_at = cur
+                db.add(
+                    OrderStatusHistory(
+                        order_id=o.id,
+                        from_status=o.status,
+                        to_status=o.status,
+                        reason="10-minute preparation warning sent",
+                        metadata_json={"event": "warning_10m_sent", "remaining_seconds": int(remaining_secs)},
+                    )
+                )
+                if emit_notifications:
+                    try:
+                        from app.services.notification_service import notify_order_prep_warning
+
+                        notify_order_prep_warning(db, o, minutes_left=10)
+                    except Exception:
+                        pass
+                triggered += 1
+                needs_commit = True
+
+    if needs_commit:
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+    return triggered
+
+
+def sweep_active_order_sla_deadlines(
+    db: Session,
+    *,
+    canteen_id: Optional[UUID] = None,
+    now: Optional[datetime] = None,
+    actor_user_id: Optional[UUID] = None,
+    trigger: str = "manual",
+) -> dict[str, Any]:
+    """
+    Indexed batch sweep of active confirmed orders within 10 minutes of (or past) their 30-minute
+    prep_deadline_at. Safe to run repeatedly from admin Run SLA Check or scheduled maintenance.
+    Records execution summary in audit_logs when invoked manually by an administrator.
+    """
+    cur = _as_utc(now) or datetime.now(timezone.utc)
+    cutoff = cur + timedelta(seconds=WARNING_10_THRESHOLD_SECONDS)
+    stmt = (
+        select(Order)
+        .where(
+            Order.payment_status == "CONFIRMED",
+            Order.status.in_(ACTIVE_QUEUE_WAITING_STATUSES),
+            (Order.prep_deadline_at.is_(None)) | (Order.prep_deadline_at <= cutoff),
+        )
+        .limit(500)
+    )
+    if canteen_id is not None:
+        stmt = stmt.where(Order.canteen_id == canteen_id)
+    orders = list(db.scalars(stmt).all())
+    triggered = evaluate_order_sla_and_warnings(db, orders, now=cur, emit_notifications=True)
+    summary: dict[str, Any] = {
+        "checked_orders": len(orders),
+        "events_triggered": triggered,
+        "executed_at": cur.isoformat(),
+        "trigger": trigger,
+    }
+    if actor_user_id is not None:
+        record_audit_log(
+            db,
+            action="queue.sla_sweep",
+            entity_type="canteen",
+            entity_id=str(canteen_id) if canteen_id else "all",
+            actor_user_id=actor_user_id,
+            details=summary,
+        )
+        db.commit()
+    return summary
 
 
 def select_optimal_counter(
@@ -280,10 +616,13 @@ def select_optimal_counter(
     explicit_counter_id: Optional[UUID] = None,
     food_preferred_counter_id: Optional[UUID] = None,
     is_express_eligible: bool = False,
+    lock_for_assignment: bool = False,
 ) -> tuple[UUID, str]:
     """
-    Dynamically route incoming orders across active canteen counters using live queue capacity
-    and express-lane rules while respecting explicitly scanned counter QRs.
+    Dynamically route incoming orders across active canteen counters using estimated
+    preparation workload (prep minutes + active item units), protected by transaction
+    advisory locking when `lock_for_assignment=True` so concurrent payments never assign
+    from the same stale workload snapshot.
     """
     if explicit_counter_id:
         cnt = db.get(Counter, explicit_counter_id)
@@ -291,54 +630,88 @@ def select_optimal_counter(
             raise HTTPException(status_code=400, detail="Invalid pickup counter")
         return cnt.id, "explicit"
 
-    counters = db.scalars(
-        select(Counter).where(Counter.canteen_id == canteen_id, Counter.is_active.is_(True)).order_by(Counter.code.asc())
-    ).all()
-    if not counters:
-        raise HTTPException(status_code=400, detail="No active pickup counter configured for this canteen")
-    if len(counters) == 1:
-        return counters[0].id, "single_counter"
+    def _compute() -> tuple[UUID, str]:
+        if lock_for_assignment and db.bind and db.bind.dialect.name == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": f"cb_counter_assign:{canteen_id}"},
+            )
 
-    load_rows = db.execute(
-        select(Order.counter_id, func.count(Order.id))
-        .where(
-            Order.canteen_id == canteen_id,
-            Order.status.in_(ACTIVE_COUNTER_LOAD_STATUSES),
-        )
-        .group_by(Order.counter_id)
-    ).all()
-    loads = {cid: int(cnt or 0) for cid, cnt in load_rows}
+        counters = db.scalars(
+            select(Counter).where(Counter.canteen_id == canteen_id, Counter.is_active.is_(True)).order_by(Counter.code.asc())
+        ).all()
+        if not counters:
+            raise HTTPException(status_code=400, detail="No active pickup counter configured for this canteen")
+        if len(counters) == 1:
+            return counters[0].id, "single_counter"
 
-    def _score(c: Counter) -> tuple[float, int, str]:
-        active = loads.get(c.id, 0)
-        cap = max(1, int(c.max_queue_capacity or 25))
-        return (active / cap, active, c.code)
+        # Order counts & sum of estimated preparation minutes per counter
+        load_rows = db.execute(
+            select(
+                Order.counter_id,
+                func.count(Order.id),
+                func.coalesce(func.sum(Order.estimated_prep_minutes), 0),
+            )
+            .where(
+                Order.canteen_id == canteen_id,
+                Order.status.in_(ACTIVE_COUNTER_LOAD_STATUSES),
+            )
+            .group_by(Order.counter_id)
+        ).all()
+        order_counts = {cid: int(cnt or 0) for cid, cnt, _ in load_rows}
+        prep_mins = {cid: int(pmin or 0) for cid, _, pmin in load_rows}
 
-    if is_express_eligible:
-        express_candidates = [
-            c for c in counters if c.counter_type == "express" and loads.get(c.id, 0) < max(1, c.max_queue_capacity)
+        # Active item units per counter for finer workload balancing
+        item_rows = db.execute(
+            select(Order.counter_id, func.coalesce(func.sum(OrderItem.quantity), 0))
+            .join(OrderItem, OrderItem.order_id == Order.id)
+            .where(
+                Order.canteen_id == canteen_id,
+                Order.status.in_(ACTIVE_COUNTER_LOAD_STATUSES),
+            )
+            .group_by(Order.counter_id)
+        ).all()
+        item_units = {cid: int(qty or 0) for cid, qty in item_rows}
+
+        def _workload(cid: UUID) -> int:
+            return prep_mins.get(cid, 0) + (item_units.get(cid, 0) * 2)
+
+        def _score(c: Counter) -> tuple[float, int, int, str]:
+            wl = _workload(c.id)
+            active = order_counts.get(c.id, 0)
+            cap = max(1, int(c.max_queue_capacity or 25))
+            return (wl / float(cap), wl, active, c.code)
+
+        if is_express_eligible:
+            express_candidates = [
+                c for c in counters if c.counter_type == "express" and order_counts.get(c.id, 0) < max(1, c.max_queue_capacity)
+            ]
+            if express_candidates:
+                chosen = min(express_candidates, key=_score)
+                return chosen.id, "express_lane"
+
+        standard_with_cap = [
+            c for c in counters if c.counter_type != "express" and order_counts.get(c.id, 0) < max(1, c.max_queue_capacity)
         ]
-        if express_candidates:
-            chosen = min(express_candidates, key=_score)
-            return chosen.id, "express_lane"
+        pool = standard_with_cap or [c for c in counters if order_counts.get(c.id, 0) < max(1, c.max_queue_capacity)] or list(counters)
 
-    standard_with_cap = [
-        c for c in counters if c.counter_type != "express" and loads.get(c.id, 0) < max(1, c.max_queue_capacity)
-    ]
-    pool = standard_with_cap or [c for c in counters if loads.get(c.id, 0) < max(1, c.max_queue_capacity)] or list(counters)
+        # Under post-payment workload assignment, always prefer the lowest-workload counter cleanly
+        if not lock_for_assignment and food_preferred_counter_id:
+            min_active = min(order_counts.get(c.id, 0) for c in pool)
+            pref = next((c for c in pool if c.id == food_preferred_counter_id), None)
+            if pref:
+                pref_active = order_counts.get(pref.id, 0)
+                pref_cap = max(1, pref.max_queue_capacity)
+                if (pref_active / pref_cap) < 0.8 and pref_active <= (min_active + 1):
+                    return pref.id, "food_default"
 
-    min_active = min(loads.get(c.id, 0) for c in pool)
-    if food_preferred_counter_id:
-        pref = next((c for c in pool if c.id == food_preferred_counter_id), None)
-        if pref:
-            pref_active = loads.get(pref.id, 0)
-            pref_cap = max(1, pref.max_queue_capacity)
-            # Only stick to item's default counter if it isn't skewed or near capacity
-            if (pref_active / pref_cap) < 0.8 and pref_active <= (min_active + 1):
-                return pref.id, "food_default"
+        chosen = min(pool, key=_score)
+        return chosen.id, "workload_balanced"
 
-    chosen = min(pool, key=_score)
-    return chosen.id, "load_balanced"
+    if lock_for_assignment and (not db.bind or db.bind.dialect.name != "postgresql"):
+        with _COUNTER_ASSIGN_THREAD_LOCK:
+            return _compute()
+    return _compute()
 
 
 def assign_order_counter(
@@ -378,6 +751,7 @@ def assign_order_counter(
         },
     )
     db.commit()
+    invalidate_board_and_queue(order.canteen_id)
     emit_order_event_sync(
         str(order.canteen_id),
         str(order.id),

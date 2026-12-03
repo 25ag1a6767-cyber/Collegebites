@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.cache import invalidate_board_and_queue
 from app.core.redis_client import safe_redis
 from app.core.security import sha256_hex
 from app.core.time_utils import get_college_tz
@@ -209,10 +210,55 @@ def _finalize_confirmed_payment(
 
     order.payment_status = "CONFIRMED"
     order.payment_method = payment.method or order.payment_method
+    if order.prep_deadline_at is None:
+        order.prep_deadline_at = now + timedelta(minutes=30)
+    order.estimated_pickup_at = order.prep_deadline_at
+
+    # Concurrency-safe workload-based counter auto-assignment upon verified payment
+    # (Preserves explicit counter pins from location QR scans or direct POS counter selection.)
+    if order.counter_id is None or (order.location_qr_id is None and order.order_channel != "pos"):
+        from app.services.queue_service import select_optimal_counter
+
+        total_qty = sum(int(it.quantity or 1) for it in (order.items or []))
+        is_express_eligible = total_qty <= 3 and int(order.estimated_prep_minutes or 12) <= 6
+        assigned_counter_id, assign_reason = select_optimal_counter(
+            db,
+            canteen_id=order.canteen_id,
+            is_express_eligible=is_express_eligible,
+            lock_for_assignment=True,
+        )
+        order.counter_id = assigned_counter_id
+        from app.models.order import OrderStatusHistory
+
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                from_status=order.status,
+                to_status=order.status,
+                changed_by_user_id=actor_user_id,
+                reason=f"Counter auto-assigned ({assign_reason})",
+                metadata_json={"event": "counter_assigned", "counter_id": str(order.counter_id), "reason": assign_reason},
+            )
+        )
+
     if order.status in ("CREATED", "PAYMENT_PENDING"):
-        transition_order_status(db, order, "PAYMENT_CONFIRMED", actor_user_id=actor_user_id, reason="Payment verified on backend")
+        transition_order_status(
+            db,
+            order,
+            "PAYMENT_CONFIRMED",
+            actor_user_id=actor_user_id,
+            reason="Payment verified on backend",
+            metadata={"event": "payment_verified", "prep_deadline_at": order.prep_deadline_at.isoformat()},
+        )
     if order.status == "PAYMENT_CONFIRMED":
-        transition_order_status(db, order, "PLACED", actor_user_id=actor_user_id, reason="Order dispatched to canteen kitchen")
+        transition_order_status(
+            db,
+            order,
+            "PLACED",
+            actor_user_id=actor_user_id,
+            reason="Order entered kitchen queue automatically",
+            metadata={"event": "order_queued", "counter_id": str(order.counter_id)},
+        )
 
     order_id_val = order.id
     canteen_id_val = order.canteen_id
@@ -253,6 +299,7 @@ def _finalize_confirmed_payment(
         )
         token_code_val = token.token_code
         db.commit()
+        invalidate_board_and_queue(canteen_id_val)
     except IntegrityError:
         db.rollback()
         already_loaded = db.scalar(

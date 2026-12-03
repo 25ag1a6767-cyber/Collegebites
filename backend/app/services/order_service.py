@@ -44,15 +44,28 @@ ALLOWED_STATUS_TRANSITIONS: dict[str, set[str]] = {
     "CREATED": {"PAYMENT_PENDING", "PAYMENT_FAILED", "CANCELLED"},
     "PAYMENT_PENDING": {"PAYMENT_CONFIRMED", "PAYMENT_FAILED", "CANCELLED"},
     "PAYMENT_CONFIRMED": {"PLACED"},
-    "PLACED": {"ACCEPTED", "REJECTED", "CANCELLED"},
-    "ACCEPTED": {"PREPARING", "REJECTED", "CANCELLED"},
-    "PREPARING": {"READY"},
+    "PLACED": {"ACCEPTED", "PREPARING", "READY", "REJECTED", "CANCELLED"},
+    "ACCEPTED": {"PREPARING", "READY", "REJECTED", "CANCELLED"},
+    "PREPARING": {"READY", "CANCELLED"},
     "READY": {"COMPLETED"},
     "COMPLETED": set(),
     "PAYMENT_FAILED": set(),
     "CANCELLED": set(),
     "REJECTED": set(),
 }
+
+
+def compute_lifecycle_stage(status: str) -> str:
+    st = (status or "").upper()
+    if st in ("CREATED", "PAYMENT_PENDING", "PAYMENT_FAILED"):
+        return "PAYMENT_PENDING"
+    if st in ("PAYMENT_CONFIRMED", "PLACED", "ACCEPTED", "PREPARING"):
+        return "QUEUED"
+    if st == "READY":
+        return "READY"
+    if st == "COMPLETED":
+        return "COLLECTED"
+    return "CANCELLED"
 
 
 def _quantize(val: Decimal) -> Decimal:
@@ -188,8 +201,16 @@ def _serialize_order_with_maps(
     policy_text: str,
     raw_guest_token: Optional[str] = None,
     queue_metrics: Optional[dict] = None,
+    sla_snapshot: Optional[dict] = None,
+    include_kitchen_qr: bool = False,
 ) -> OrderOut:
     items_out = [OrderItemOut.model_validate(item) for item in order.items]
+    sla = sla_snapshot or {}
+    def _utc(dt: Optional[datetime]) -> Optional[datetime]:
+        if dt is None:
+            return None
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
     return OrderOut(
         id=order.id,
         order_number=order.order_number,
@@ -214,20 +235,33 @@ def _serialize_order_with_maps(
         total_amount=order.total_amount,
         coupon_code=order.coupon_code,
         estimated_prep_minutes=order.estimated_prep_minutes,
-        estimated_pickup_at=order.estimated_pickup_at,
+        estimated_pickup_at=_utc(order.estimated_pickup_at),
+        prep_deadline_at=_utc(sla.get("prep_deadline_at") or order.prep_deadline_at),
+        paid_at=_utc(sla.get("paid_at") or order.confirmed_at),
+        server_time=_utc(sla.get("server_time")) or datetime.now(timezone.utc),
+        remaining_seconds=sla.get("remaining_seconds"),
+        is_delayed=bool(sla.get("is_delayed", order.is_delayed)),
+        delayed_at=_utc(sla.get("delayed_at") or order.delayed_at),
+        warning_stage=sla.get("warning_stage"),
+        warning_10_sent_at=_utc(order.warning_10_sent_at),
+        warning_5_sent_at=_utc(order.warning_5_sent_at),
+        lifecycle_stage=compute_lifecycle_stage(order.status),
         delayed_minutes=order.delayed_minutes,
         delay_reason=order.delay_reason,
         is_priority=order.is_priority,
         queue_position=(queue_metrics or {}).get("queue_position"),
         orders_ahead_count=(queue_metrics or {}).get("orders_ahead_count"),
         counter_queue_position=(queue_metrics or {}).get("counter_queue_position"),
+        counter_active_item_units=(queue_metrics or {}).get("counter_active_item_units"),
+        counter_workload_minutes=(queue_metrics or {}).get("counter_workload_minutes"),
         dynamic_wait_minutes=(queue_metrics or {}).get("dynamic_wait_minutes"),
         waiting_time_available=(queue_metrics or {}).get("waiting_time_available", True),
         waiting_time_message=(queue_metrics or {}).get("waiting_time_message"),
         last_updated_at=(queue_metrics or {}).get("last_updated_at"),
         pickup_token_code=token_row.token_code if token_row else None,
-        qr_verification_path=qr_row.verification_path if qr_row else None,
-        qr_token_raw=qr_row.qr_payload_encoded if qr_row else None,
+        qr_verification_path=qr_row.verification_path if (qr_row and not include_kitchen_qr) else None,
+        qr_token_raw=qr_row.qr_payload_encoded if (qr_row and not include_kitchen_qr) else None,
+        kitchen_qr_payload=(qr_row.kitchen_qr_payload_encoded if (qr_row and include_kitchen_qr) else None),
         guest_access_token=raw_guest_token,
         razorpay_order_id=pay_row.provider_order_id if (pay_row and pay_row.provider == "razorpay") else None,
         razorpay_key_id=razorpay_gateway.public_key_id if order.payment_method == "razorpay" else None,
@@ -243,9 +277,25 @@ def _serialize_order_with_maps(
     )
 
 
-def serialize_orders_batch(db: Session, orders: list[Order]) -> list[OrderOut]:
+def serialize_orders_batch(
+    db: Session,
+    orders: list[Order],
+    *,
+    include_kitchen_qr: bool = False,
+    evaluate_sla: bool = True,
+) -> list[OrderOut]:
     if not orders:
         return []
+    from app.services.queue_service import (
+        compute_order_queue_metrics_map,
+        compute_order_sla_snapshot,
+        evaluate_order_sla_and_warnings,
+    )
+
+    now_utc = datetime.now(timezone.utc)
+    if evaluate_sla:
+        evaluate_order_sla_and_warnings(db, orders, now=now_utc)
+
     oids = [o.id for o in orders]
     cids = list({o.canteen_id for o in orders})
     canteens_list = (
@@ -275,7 +325,6 @@ def serialize_orders_batch(db: Session, orders: list[Order]) -> list[OrderOut]:
             pays[p.order_id] = p
     college_cfg = get_college_config_snapshot(db)
     policy_text = college_cfg.get("cancellation_policy_text") or ""
-    from app.services.queue_service import compute_order_queue_metrics_map
 
     q_metrics_map = compute_order_queue_metrics_map(
         db,
@@ -294,19 +343,37 @@ def serialize_orders_batch(db: Session, orders: list[Order]) -> list[OrderOut]:
             pay_row=pays.get(o.id),
             policy_text=policy_text,
             queue_metrics=q_metrics_map.get(o.id),
+            sla_snapshot=compute_order_sla_snapshot(o, now=now_utc),
+            include_kitchen_qr=include_kitchen_qr,
         )
         for o in orders
     ]
 
 
-def serialize_order(db: Session, order: Order, *, raw_guest_token: Optional[str] = None) -> OrderOut:
+def serialize_order(
+    db: Session,
+    order: Order,
+    *,
+    raw_guest_token: Optional[str] = None,
+    include_kitchen_qr: bool = False,
+    evaluate_sla: bool = True,
+) -> OrderOut:
+    from app.services.queue_service import (
+        compute_order_queue_metrics_map,
+        compute_order_sla_snapshot,
+        evaluate_order_sla_and_warnings,
+    )
+
+    now_utc = datetime.now(timezone.utc)
+    if evaluate_sla:
+        evaluate_order_sla_and_warnings(db, [order], now=now_utc)
+
     canteen = db.get(Canteen, order.canteen_id)
-    counter = db.get(Counter, order.counter_id)
+    counter = db.get(Counter, order.counter_id) if order.counter_id else None
     token_row = db.scalar(select(PickupToken).where(PickupToken.order_id == order.id))
     qr_row = db.scalar(select(OrderQRCode).where(OrderQRCode.order_id == order.id))
     pay_row = db.scalar(select(Payment).where(Payment.order_id == order.id).order_by(Payment.created_at.desc()))
     policy_text = get_college_config_snapshot(db).get("cancellation_policy_text") or ""
-    from app.services.queue_service import compute_order_queue_metrics_map
 
     q_metrics = compute_order_queue_metrics_map(
         db, [order], precomputed_canteens={canteen.id: canteen} if canteen else None
@@ -321,6 +388,8 @@ def serialize_order(db: Session, order: Order, *, raw_guest_token: Optional[str]
         policy_text=policy_text,
         raw_guest_token=raw_guest_token,
         queue_metrics=q_metrics,
+        sla_snapshot=compute_order_sla_snapshot(order, now=now_utc),
+        include_kitchen_qr=include_kitchen_qr,
     )
 
 
@@ -493,13 +562,18 @@ def checkout_order(
 
     from app.services.queue_service import select_optimal_counter
 
-    counter_id, _routing_mode = select_optimal_counter(
-        db,
-        canteen_id=canteen.id,
-        explicit_counter_id=counter_id,
-        food_preferred_counter_id=first_food.counter_id if first_food else None,
-        is_express_eligible=is_express_eligible,
-    )
+    # Rule 3.3: Do NOT assign a pickup counter before verified payment confirmation for online Razorpay orders
+    # (Explicit location QR scans and immediate paid POS counter orders still resolve counter immediately.)
+    if payload.payment_method == "razorpay" and location_qr_id is None and counter_id is None:
+        counter_id = None
+    else:
+        counter_id, _routing_mode = select_optimal_counter(
+            db,
+            canteen_id=canteen.id,
+            explicit_counter_id=counter_id,
+            food_preferred_counter_id=first_food.counter_id if first_food else None,
+            is_express_eligible=is_express_eligible,
+        )
 
     kitchen_id = first_food.kitchen_id if (first_food and first_food.kitchen_id) else None
     if not kitchen_id:

@@ -52,7 +52,7 @@ def _place_paid_order(client: TestClient, student_headers: dict, canteen_id: str
 def test_tokens_never_repeat_across_days_and_stale_orders_hidden_by_default(client: TestClient, clean_db_and_seed):
     student = login_as(client, "student@collegebites.edu", "Student@12345")
     kitchen = login_as(client, "kitchen@collegebites.edu", "Staff@12345")
-    pickup = login_as(client, "pickup@collegebites.edu", "Staff@12345")
+    manager = login_as(client, "manager@collegebites.edu", "Staff@12345")
 
     main_canteen = next(c for c in client.get("/api/v1/canteens").json() if c["slug"] == "main-canteen")
     food = client.get(f"/api/v1/menus/canteens/{main_canteen['id']}/items").json()[0]
@@ -99,10 +99,10 @@ def test_tokens_never_repeat_across_days_and_stale_orders_hidden_by_default(clie
     assert today_order["id"] in all_ids
     assert prior_order["id"] in all_ids
 
-    # Manual pickup verification can still resolve the prior active token cleanly
+    # Manual pickup verification can still resolve the prior active token cleanly across any counter
     ver_old = client.post(
         "/api/v1/pickup/verify",
-        headers=pickup["headers"],
+        headers=manager["headers"],
         json={"pickup_token": "A001", "canteen_id": main_canteen["id"]},
     )
     assert ver_old.status_code == 200, ver_old.text

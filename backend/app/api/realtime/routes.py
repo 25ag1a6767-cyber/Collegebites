@@ -380,6 +380,7 @@ async def stream_staff_orders(
     status_filter: Optional[str] = Query(default=None, alias="status"),
     payment_status: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
+    for_kitchen: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=200),
     last_version: Optional[str] = Query(default=None),
     once: bool = Query(default=False),
@@ -401,7 +402,7 @@ async def stream_staff_orders(
             q=q,
         )
         board_wm = realtime_service.compute_board_watermark(sess, scoped_canteen)
-        return sha256_hex(f"{ver}|{board_wm}")[:16]
+        return sha256_hex(f"{ver}|{board_wm}|{int(for_kitchen)}")[:16]
 
     def _fetch(sess: Session) -> tuple[Optional[str], Optional[dict[str, Any]]]:
         snap = realtime_service.fetch_staff_orders_snapshot(
@@ -411,6 +412,7 @@ async def stream_staff_orders(
             payment_status=payment_status,
             q=q,
             limit=limit,
+            include_kitchen_qr=for_kitchen,
         )
         return snap.get("version"), snap
 

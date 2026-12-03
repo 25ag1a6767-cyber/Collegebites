@@ -142,12 +142,14 @@ def get_order_queue_status(
         "order_id": str(order_out.id),
         "order_number": order_out.order_number,
         "status": order_out.status,
-        "counter_id": str(order_out.counter_id),
+        "counter_id": str(order_out.counter_id) if order_out.counter_id else None,
         "counter_name": order_out.counter_name,
         "is_priority": order_out.is_priority,
         "queue_position": order_out.queue_position,
         "orders_ahead_count": order_out.orders_ahead_count,
         "counter_queue_position": order_out.counter_queue_position,
+        "counter_active_item_units": order_out.counter_active_item_units,
+        "counter_workload_minutes": order_out.counter_workload_minutes,
         "dynamic_wait_minutes": order_out.dynamic_wait_minutes if wait_available else None,
         "estimated_prep_minutes": order_out.estimated_prep_minutes,
         "estimated_pickup_at": order_out.estimated_pickup_at.isoformat() if order_out.estimated_pickup_at else None,
@@ -176,6 +178,26 @@ def reassign_order_counter(
         order_id=order_id,
         counter_id=payload.counter_id,
         actor_user_id=principal.user.id,
+    )
+
+
+@router.post("/sla-sweep")
+def trigger_sla_sweep(
+    canteen_id: Optional[UUID] = Query(default=None),
+    principal: AuthenticatedPrincipal = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER)
+    ),
+    db: Session = Depends(get_db),
+):
+    if canteen_id is not None:
+        enforce_canteen_scope(principal, canteen_id)
+    elif not principal.has_role(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN):
+        canteen_id = principal.assigned_canteen_id
+    return queue_service.sweep_active_order_sla_deadlines(
+        db,
+        canteen_id=canteen_id,
+        actor_user_id=principal.user.id,
+        trigger="admin_manual",
     )
 
 

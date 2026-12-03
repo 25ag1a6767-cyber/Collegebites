@@ -5,7 +5,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.security import generate_signed_qr_token
+from app.core.security import generate_signed_kitchen_qr_token, generate_signed_qr_token
 from app.core.time_utils import today_college
 from app.models.college import Canteen
 from app.models.order import Order
@@ -22,6 +22,11 @@ def generate_token_and_qr_for_confirmed_order(db: Session, order: Order) -> tupl
     existing_token = db.scalar(select(PickupToken).where(PickupToken.order_id == order.id))
     existing_qr = db.scalar(select(OrderQRCode).where(OrderQRCode.order_id == order.id))
     if existing_token and existing_qr:
+        if not existing_qr.kitchen_qr_token_hash:
+            k_raw, k_hash = generate_signed_kitchen_qr_token()
+            existing_qr.kitchen_qr_token_hash = k_hash
+            existing_qr.kitchen_qr_payload_encoded = k_raw
+            db.flush()
         return existing_token, existing_qr
 
     canteen = db.get(Canteen, order.canteen_id)
@@ -149,6 +154,7 @@ def generate_token_and_qr_for_confirmed_order(db: Session, order: Order) -> tupl
 
     if not existing_qr:
         raw_qr_token, token_hash = generate_signed_qr_token()
+        kitchen_qr_raw, kitchen_qr_hash = generate_signed_kitchen_qr_token()
         verification_path = f"/pickup/verify#token={raw_qr_token}"
         qr_url = f"{settings.PUBLIC_BASE_URL.rstrip('/')}{verification_path}"
         qr_row = OrderQRCode(
@@ -157,11 +163,19 @@ def generate_token_and_qr_for_confirmed_order(db: Session, order: Order) -> tupl
             token_hash=token_hash,
             verification_path=verification_path,
             qr_payload_encoded=qr_url,
+            kitchen_qr_token_hash=kitchen_qr_hash,
+            kitchen_qr_payload_encoded=kitchen_qr_raw,
+            expires_at=None,
         )
         db.add(qr_row)
         db.flush()
     else:
         qr_row = existing_qr
+        if not qr_row.kitchen_qr_token_hash:
+            k_raw, k_hash = generate_signed_kitchen_qr_token()
+            qr_row.kitchen_qr_token_hash = k_hash
+            qr_row.kitchen_qr_payload_encoded = k_raw
+            db.flush()
 
     # Award loyalty points once if registered customer
     if order.customer_id and order.total_amount >= Decimal("20.00"):

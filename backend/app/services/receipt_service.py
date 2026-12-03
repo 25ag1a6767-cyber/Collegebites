@@ -2,6 +2,7 @@ import base64
 import hmac
 import io
 import ipaddress
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -478,17 +479,37 @@ def generate_receipt_pdf_bytes(
     return buf.getvalue(), snap["order_number"]
 
 
+def _allow_direct_lan_tcp() -> bool:
+    """
+    Vercel/Lambda cloud functions must NEVER attempt direct TCP connections to private
+    campus LAN thermal printer IPs. Route to `local_agent_escpos` on serverless runtimes.
+    """
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        return False
+    return True
+
+
+def _get_kitchen_qr_payload_for_order(db: Session, order_id: UUID) -> Optional[str]:
+    qr_rec = db.scalar(select(OrderQRCode).where(OrderQRCode.order_id == order_id))
+    if qr_rec and qr_rec.kitchen_qr_payload_encoded:
+        return qr_rec.kitchen_qr_payload_encoded
+    return None
+
+
 def get_escpos_payload(
     db: Session,
     order_id_or_number: str,
     *,
     paper_width: str = "80mm",
+    copy_type: str = "customer",
     user_id: Optional[UUID] = None,
     is_staff: bool = False,
     staff_canteen_id: Optional[UUID] = None,
     staff_counter_id: Optional[UUID] = None,
     guest_access_token: Optional[str] = None,
 ) -> dict[str, Any]:
+    if copy_type == "kitchen" and not is_staff:
+        raise HTTPException(status_code=403, detail="Only authorized staff may fetch kitchen thermal copy")
     order, receipt = _resolve_order_and_receipt(
         db,
         order_id_or_number,
@@ -498,16 +519,20 @@ def get_escpos_payload(
         staff_counter_id=staff_counter_id,
         guest_access_token=guest_access_token,
     )
+    kitchen_qr = _get_kitchen_qr_payload_for_order(db, order.id) if copy_type == "kitchen" else None
     raw_bytes = build_escpos_receipt_bytes(
         receipt.receipt_snapshot,
         paper_width=paper_width,
         is_reprint=receipt.reprint_count > 0,
         reprint_number=receipt.reprint_count,
+        qr_override=kitchen_qr,
+        qr_label="KITCHEN READY QR - SCAN WHEN PREPARED" if kitchen_qr else None,
     )
     return {
         "order_number": order.order_number,
         "pickup_token": receipt.pickup_token_code,
         "paper_width": paper_width,
+        "copy_type": copy_type,
         "escpos_base64": base64.b64encode(raw_bytes).decode("ascii"),
         "byte_length": len(raw_bytes),
     }
@@ -575,7 +600,7 @@ def ensure_customer_receipt_print_job(
     return job
 
 
-KOT_ALLOWED_STATUSES = ("ACCEPTED", "PREPARING", "READY", "COMPLETED")
+KOT_ALLOWED_STATUSES = ("PLACED", "ACCEPTED", "PREPARING", "READY", "COMPLETED")
 
 
 def get_kitchen_ticket_escpos_payload(
@@ -627,6 +652,7 @@ def get_kitchen_ticket_escpos_payload(
         "station_filter_name": station_names.get(station_id) if station_id else None,
         "order_time": local_ts.strftime("%d-%b %I:%M %p"),
         "notes": order.notes,
+        "kitchen_qr_payload": _get_kitchen_qr_payload_for_order(db, order.id),
         "items": [
             {
                 "item_name": oi.item_name,
@@ -681,34 +707,48 @@ def ensure_kot_print_job_for_accepted_order(
     if not receipt:
         return None
 
-    target = "network_escpos" if settings.NETWORK_PRINTER_ENABLED else "80mm"
+    kot_data = get_kitchen_ticket_escpos_payload(db, str(order.id), paper_width="80mm")
+    raw_kot = base64.b64decode(kot_data["escpos_base64"])
+    kot_checksum = compute_escpos_checksum(raw_kot)
+
+    use_direct_tcp = bool(
+        _allow_direct_lan_tcp() and settings.NETWORK_PRINTER_ENABLED and settings.DEFAULT_PRINTER_IP
+    )
+    target = "network_escpos" if use_direct_tcp else "local_agent_escpos"
     kot_job = ReceiptPrintJob(
         receipt_id=receipt.id,
         order_id=order.id,
+        canteen_id=order.canteen_id,
         job_type="kot",
+        idempotency_key=f"kot:{order.id}",
         printer_target=target,
         printer_name="Kitchen Thermal KOT Printer",
         paper_width="80mm",
-        network_host=settings.DEFAULT_PRINTER_IP if settings.NETWORK_PRINTER_ENABLED else None,
-        network_port=settings.DEFAULT_PRINTER_PORT if settings.NETWORK_PRINTER_ENABLED else None,
+        network_host=settings.DEFAULT_PRINTER_IP if use_direct_tcp else None,
+        network_port=settings.DEFAULT_PRINTER_PORT if use_direct_tcp else None,
         is_reprint=False,
-        status="queued",
+        status="pending",
+        max_retries=10,
+        payload_checksum=kot_checksum,
+        total_bytes=len(raw_kot),
+        total_segments=1,
+        resume_mode="exact_offset",
         requested_by_user_id=actor_user_id,
     )
     db.add(kot_job)
     db.flush()
 
-    if settings.NETWORK_PRINTER_ENABLED and settings.DEFAULT_PRINTER_IP:
+    if use_direct_tcp and settings.DEFAULT_PRINTER_IP:
         try:
-            kot_data = get_kitchen_ticket_escpos_payload(db, str(order.id), paper_width="80mm")
-            raw_kot = base64.b64decode(kot_data["escpos_base64"])
             send_escpos_network_tcp(settings.DEFAULT_PRINTER_IP, settings.DEFAULT_PRINTER_PORT, raw_kot)
             kot_job.status = "completed"
+            kot_job.completed_at = datetime.now(timezone.utc)
+            kot_job.last_printed_segment_index = 1
+            kot_job.last_printed_byte_offset = len(raw_kot)
         except Exception as exc:
             kot_job.status = "failed"
             kot_job.error_message = f"Auto KOT print failed: {str(exc)[:200]}"
-    else:
-        kot_job.status = "completed"
+            kot_job.next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=15)
 
     record_audit_log(
         db,
@@ -776,11 +816,14 @@ def trigger_print_job(
 
     resolved_host = _validate_printer_host(payload.network_host) if (payload.printer_target == "network_escpos" and payload.network_host) else None
     job_type = "kitchen_receipt" if payload.printer_target == "local_agent_escpos" else "customer_receipt"
+    kitchen_qr = _get_kitchen_qr_payload_for_order(db, order.id) if job_type == "kitchen_receipt" else None
     segments = build_escpos_receipt_segments(
         receipt.receipt_snapshot,
         paper_width="80mm" if payload.paper_width == "a4" else payload.paper_width,
         is_reprint=is_reprint,
         reprint_number=receipt.reprint_count,
+        qr_override=kitchen_qr,
+        qr_label="KITCHEN READY QR - SCAN WHEN PREPARED" if kitchen_qr else None,
     )
     raw_bytes = b"".join(s["bytes"] for s in segments)
     job = ReceiptPrintJob(
@@ -922,11 +965,14 @@ def ensure_kitchen_receipt_print_job(
 
     printer = _select_kitchen_printer_for_order(db, order.canteen_id, order.counter_id)
     paper_width = printer.paper_width if printer else "80mm"
+    kitchen_qr = _get_kitchen_qr_payload_for_order(db, order.id)
     segments = build_escpos_receipt_segments(
         receipt.receipt_snapshot,
         paper_width=paper_width,
         is_reprint=False,
         reprint_number=0,
+        qr_override=kitchen_qr,
+        qr_label="KITCHEN READY QR - SCAN WHEN PREPARED" if kitchen_qr else None,
     )
     raw_bytes = b"".join(s["bytes"] for s in segments)
     checksum = compute_escpos_checksum(raw_bytes)
@@ -937,8 +983,11 @@ def ensure_kitchen_receipt_print_job(
     )
 
     use_direct_tcp = bool(
-        (printer and printer.connection_type == "network_escpos" and printer.network_host)
-        or (not printer and settings.NETWORK_PRINTER_ENABLED and settings.DEFAULT_PRINTER_IP)
+        _allow_direct_lan_tcp()
+        and (
+            (printer and printer.connection_type == "network_escpos" and printer.network_host)
+            or (not printer and settings.NETWORK_PRINTER_ENABLED and settings.DEFAULT_PRINTER_IP)
+        )
     )
     target = "network_escpos" if use_direct_tcp else "local_agent_escpos"
     host = (printer.network_host if printer else None) or (settings.DEFAULT_PRINTER_IP if use_direct_tcp else None)
@@ -1268,12 +1317,30 @@ def _build_agent_job_payload(db: Session, printer: PrinterDevice, job: ReceiptPr
 
     paper_width = printer.paper_width or job.paper_width or "80mm"
     reprint_num = receipt.reprint_count if job.is_reprint else 0
-    segments = build_escpos_receipt_segments(
-        receipt.receipt_snapshot,
-        paper_width=paper_width,
-        is_reprint=bool(job.is_reprint),
-        reprint_number=reprint_num,
-    )
+    kitchen_qr = _get_kitchen_qr_payload_for_order(db, order.id) if job.job_type in ("kitchen_receipt", "kot") else None
+    if job.job_type == "kot":
+        kot_data = get_kitchen_ticket_escpos_payload(db, str(order.id), paper_width="80mm" if paper_width == "a4" else paper_width)
+        kot_raw = base64.b64decode(kot_data["escpos_base64"])
+        segments = [
+            {
+                "index": 0,
+                "name": "kot_ticket",
+                "byte_start": 0,
+                "byte_end": len(kot_raw),
+                "byte_length": len(kot_raw),
+                "bytes": kot_raw,
+                "base64_bytes": kot_data["escpos_base64"],
+            }
+        ]
+    else:
+        segments = build_escpos_receipt_segments(
+            receipt.receipt_snapshot,
+            paper_width=paper_width,
+            is_reprint=bool(job.is_reprint),
+            reprint_number=reprint_num,
+            qr_override=kitchen_qr,
+            qr_label="KITCHEN READY QR - SCAN WHEN PREPARED" if kitchen_qr else None,
+        )
     raw_bytes = b"".join(s["bytes"] for s in segments)
     checksum = compute_escpos_checksum(raw_bytes)
     job.payload_checksum = checksum
@@ -1290,13 +1357,19 @@ def _build_agent_job_payload(db: Session, printer: PrinterDevice, job: ReceiptPr
         resume_byte = 0
         effective_mode = "controlled_reprint_continuation" if job.last_printed_segment_index > 0 else "exact_offset"
 
+    # Never leak Customer Pickup QR into kitchen print agent payloads
+    agent_snapshot = dict(receipt.receipt_snapshot)
+    if kitchen_qr:
+        agent_snapshot["qr_payload"] = kitchen_qr
+        agent_snapshot["qr_type"] = "kitchen_ready"
+
     return {
         "job": serialize_print_job(db, job).model_dump(mode="json"),
         "order_number": order.order_number,
         "pickup_token_code": receipt.pickup_token_code,
         "paper_width": paper_width,
         "payload_checksum": checksum,
-        "receipt_snapshot": receipt.receipt_snapshot,
+        "receipt_snapshot": agent_snapshot,
         "escpos_base64": base64.b64encode(raw_bytes).decode("ascii"),
         "segments": [
             {
@@ -1331,7 +1404,7 @@ def claim_next_kitchen_print_job(db: Session, printer: PrinterDevice) -> dict[st
             select(ReceiptPrintJob)
             .where(
                 ReceiptPrintJob.canteen_id == printer.canteen_id,
-                ReceiptPrintJob.job_type == "kitchen_receipt",
+                ReceiptPrintJob.job_type.in_(("kitchen_receipt", "kot")),
                 ReceiptPrintJob.status.in_(("pending", "queued", "failed", "printing")),
             )
             .order_by(ReceiptPrintJob.created_at.asc())
@@ -1536,17 +1609,23 @@ def trigger_kitchen_reprint(
 
     printer = _select_kitchen_printer_for_order(db, order.canteen_id, order.counter_id)
     width = paper_width or (printer.paper_width if printer else "80mm")
+    kitchen_qr = _get_kitchen_qr_payload_for_order(db, order.id)
     segments = build_escpos_receipt_segments(
         receipt.receipt_snapshot,
         paper_width="80mm" if width == "a4" else width,
         is_reprint=True,
         reprint_number=receipt.reprint_count,
+        qr_override=kitchen_qr,
+        qr_label="KITCHEN READY QR - SCAN WHEN PREPARED" if kitchen_qr else None,
     )
     raw_bytes = b"".join(s["bytes"] for s in segments)
     checksum = compute_escpos_checksum(raw_bytes)
     use_direct_tcp = bool(
-        (printer and printer.connection_type == "network_escpos" and printer.network_host)
-        or (not printer and settings.NETWORK_PRINTER_ENABLED and settings.DEFAULT_PRINTER_IP)
+        _allow_direct_lan_tcp()
+        and (
+            (printer and printer.connection_type == "network_escpos" and printer.network_host)
+            or (not printer and settings.NETWORK_PRINTER_ENABLED and settings.DEFAULT_PRINTER_IP)
+        )
     )
     target = "network_escpos" if use_direct_tcp else "local_agent_escpos"
     host = (printer.network_host if printer else None) or (settings.DEFAULT_PRINTER_IP if use_direct_tcp else None)
@@ -1650,11 +1729,14 @@ def process_retryable_network_print_jobs(db: Session) -> dict[str, int]:
         port = job.network_port or settings.DEFAULT_PRINTER_PORT or 9100
         if not host:
             continue
+        kitchen_qr = _get_kitchen_qr_payload_for_order(db, order.id) if job.job_type == "kitchen_receipt" else None
         segments = build_escpos_receipt_segments(
             receipt.receipt_snapshot,
             paper_width="80mm" if job.paper_width == "a4" else job.paper_width,
             is_reprint=job.is_reprint,
             reprint_number=receipt.reprint_count if job.is_reprint else 0,
+            qr_override=kitchen_qr,
+            qr_label="KITCHEN READY QR - SCAN WHEN PREPARED" if kitchen_qr else None,
         )
         start_seg = job.last_printed_segment_index if job.resume_mode == "exact_offset" else 0
         job.retry_count += 1
@@ -1704,7 +1786,7 @@ def build_kitchen_print_dashboard(
         printer_stmt = printer_stmt.where(PrinterDevice.canteen_id == canteen_id)
     printers = [_serialize_printer_device(db, p) for p in db.scalars(printer_stmt).all()]
 
-    base_stmt = select(ReceiptPrintJob).where(ReceiptPrintJob.job_type == "kitchen_receipt")
+    base_stmt = select(ReceiptPrintJob).where(ReceiptPrintJob.job_type.in_(("kitchen_receipt", "kot")))
     if canteen_id:
         base_stmt = base_stmt.where(ReceiptPrintJob.canteen_id == canteen_id)
     all_kitchen_jobs = list(db.scalars(base_stmt.order_by(ReceiptPrintJob.created_at.desc()).limit(250)).all())
@@ -1763,11 +1845,14 @@ def retry_print_job(db: Session, job_id: UUID, actor_user_id: UUID, actor_label:
         host = job.network_host or settings.DEFAULT_PRINTER_IP
         port = job.network_port or settings.DEFAULT_PRINTER_PORT or 9100
         try:
+            kitchen_qr = _get_kitchen_qr_payload_for_order(db, order.id) if job.job_type == "kitchen_receipt" else None
             segments = build_escpos_receipt_segments(
                 receipt.receipt_snapshot,
                 paper_width="80mm" if job.paper_width == "a4" else job.paper_width,
                 is_reprint=job.is_reprint,
                 reprint_number=receipt.reprint_count if job.is_reprint else 0,
+                qr_override=kitchen_qr,
+                qr_label="KITCHEN READY QR - SCAN WHEN PREPARED" if kitchen_qr else None,
             )
             start_seg = job.last_printed_segment_index if (job.resume_mode == "exact_offset" and job.last_printed_segment_index > 0) else 0
             tcp_res = send_escpos_segments_tcp(host, port, segments, start_segment_index=start_seg)

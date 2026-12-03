@@ -97,12 +97,13 @@ class Order(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_orders_canteen_status_ready", "canteen_id", "status", "ready_at"),
         Index("ix_orders_canteen_status_completed", "canteen_id", "status", "completed_at"),
         Index("ix_orders_created_at", "created_at"),
+        Index("ix_orders_active_deadline", "status", "prep_deadline_at", "is_delayed"),
     )
 
     order_number: Mapped[str] = mapped_column(String(40), nullable=False, unique=True, index=True)
     idempotency_key: Mapped[Optional[str]] = mapped_column(String(120), unique=True, index=True)
     canteen_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("canteens.id", ondelete="RESTRICT"), nullable=False, index=True)
-    counter_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("counters.id", ondelete="RESTRICT"), nullable=False)
+    counter_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("counters.id", ondelete="RESTRICT"), nullable=True)
     kitchen_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("kitchens.id", ondelete="SET NULL"))
     table_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("tables.id", ondelete="SET NULL"))
     kiosk_device_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("kiosk_devices.id", ondelete="SET NULL"))
@@ -132,11 +133,17 @@ class Order(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     estimated_prep_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=12)
     estimated_pickup_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    prep_deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     preparing_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     ready_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    is_delayed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    delayed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    warning_10_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    warning_5_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    delay_notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     delayed_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     delay_reason: Mapped[Optional[str]] = mapped_column(String(255))
     is_priority: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

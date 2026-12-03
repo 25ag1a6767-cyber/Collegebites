@@ -151,7 +151,7 @@ class OrderOut(ORMModel):
     order_number: str
     canteen_id: UUID
     canteen_name: Optional[str] = None
-    counter_id: UUID
+    counter_id: Optional[UUID] = None
     counter_name: Optional[str] = None
     kitchen_id: Optional[UUID]
     table_id: Optional[UUID]
@@ -171,12 +171,24 @@ class OrderOut(ORMModel):
     coupon_code: Optional[str]
     estimated_prep_minutes: int
     estimated_pickup_at: Optional[datetime]
+    prep_deadline_at: Optional[datetime] = None
+    paid_at: Optional[datetime] = None
+    server_time: Optional[datetime] = None
+    remaining_seconds: Optional[int] = None
+    is_delayed: bool = False
+    delayed_at: Optional[datetime] = None
+    warning_stage: Optional[str] = None
+    warning_10_sent_at: Optional[datetime] = None
+    warning_5_sent_at: Optional[datetime] = None
+    lifecycle_stage: str = "QUEUED"
     delayed_minutes: int
     delay_reason: Optional[str]
     is_priority: bool = False
     queue_position: Optional[int] = None
     orders_ahead_count: Optional[int] = None
     counter_queue_position: Optional[int] = None
+    counter_active_item_units: Optional[int] = None
+    counter_workload_minutes: Optional[int] = None
     dynamic_wait_minutes: Optional[int] = None
     waiting_time_available: bool = True
     waiting_time_message: Optional[str] = None
@@ -184,6 +196,7 @@ class OrderOut(ORMModel):
     pickup_token_code: Optional[str] = None
     qr_verification_path: Optional[str] = None
     qr_token_raw: Optional[str] = None
+    kitchen_qr_payload: Optional[str] = None
     guest_access_token: Optional[str] = None
     razorpay_order_id: Optional[str] = None
     razorpay_key_id: Optional[str] = None

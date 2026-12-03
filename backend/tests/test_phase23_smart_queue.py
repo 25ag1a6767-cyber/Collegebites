@@ -139,14 +139,14 @@ def test_smart_queue_positions_routing_reassignment_and_autoremoval(client: Test
     # Should avoid express counter and avoid overloaded default counter (or balance evenly across active pickup counters)
     assert slow_ord.json()["counter_id"] != counter_exp["id"]
 
-    # 6. Complete Order 2 -> auto-removes from active_orders_queue & decrements orders_ahead_count / dynamic wait
+    # 6. Complete Order 2 (reassigned to Counter Beta) -> manager handles handover across counters
     assert client.post(f"/api/v1/kitchen/orders/{o2['id']}/accept", headers=kitchen["headers"]).status_code == 200
     assert client.post(f"/api/v1/kitchen/orders/{o2['id']}/start-preparing", headers=kitchen["headers"]).status_code == 200
     assert client.post(f"/api/v1/kitchen/orders/{o2['id']}/mark-ready", headers=kitchen["headers"]).status_code == 200
     assert (
         client.post(
             "/api/v1/pickup/handover",
-            headers=pickup["headers"],
+            headers=manager["headers"],
             json={"order_id": o2["id"], "counter_id": counter_beta["id"], "verification_method": "manual_token"},
         ).status_code
         == 200

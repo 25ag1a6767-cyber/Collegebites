@@ -88,6 +88,37 @@ class DigitalBoardResponse(BaseModel):
     version: Optional[str] = None
 
 
+class PublicBoardTokenItem(BaseModel):
+    """Strictly PII-free token item safe for public cafeteria TV/pickup displays."""
+    token_code: str
+    counter_code: str
+    counter_name: str
+    canteen_name: str
+    status: str  # PREPARING | READY | COLLECTED
+    sequence_number: int = 0
+    ready_at: Optional[datetime] = None
+    collected_at: Optional[datetime] = None
+
+
+class PublicBoardCounterColumn(BaseModel):
+    counter_code: str
+    counter_name: str
+    canteen_name: str
+    ready_tokens: list[PublicBoardTokenItem] = []
+    preparing_count: int = 0
+
+
+class PublicPickupBoardResponse(BaseModel):
+    canteen_id: Optional[UUID] = None
+    canteen_name: str
+    counters: list[PublicBoardCounterColumn] = []
+    ready_for_pickup: list[PublicBoardTokenItem] = []
+    now_preparing: list[PublicBoardTokenItem] = []
+    recently_collected: list[PublicBoardTokenItem] = []
+    server_time: datetime
+    version: str
+
+
 class TokenBoardOrderItemDetail(BaseModel):
     id: UUID
     item_name: str

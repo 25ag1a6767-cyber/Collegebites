@@ -65,6 +65,7 @@ class UserOut(ORMModel):
     roles: list[str] = []
     permissions: list[str] = []
     assigned_canteen_id: Optional[UUID] = None
+    assigned_counter_id: Optional[UUID] = None
     created_at: datetime
 
 

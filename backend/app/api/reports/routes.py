@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.http_cache import set_private_no_store
 from app.core.permissions import (
     ROLE_CANTEEN_MANAGER,
     ROLE_COLLEGE_ADMIN,
@@ -19,6 +20,18 @@ from app.services import report_service
 router = APIRouter(prefix="/reports", tags=["Reports & Analytics"])
 
 REPORT_ROLES = (ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER)
+
+
+@router.get("/live-operations")
+def get_live_operations_monitor(
+    response: Response,
+    canteen_id: Optional[UUID] = Query(default=None),
+    principal: AuthenticatedPrincipal = Depends(require_roles(*REPORT_ROLES)),
+    db: Session = Depends(get_db),
+):
+    set_private_no_store(response)
+    scoped_cid = scoped_canteen_for_principal(principal, canteen_id)
+    return report_service.get_live_operations_monitor(db, canteen_id=scoped_cid)
 
 
 @router.get("/dashboard")

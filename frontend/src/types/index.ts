@@ -9,6 +9,7 @@ export interface User {
   roles: string[];
   permissions: string[];
   assigned_canteen_id?: string | null;
+  assigned_counter_id?: string | null;
 }
 
 export interface CollegeSettings {
@@ -206,7 +207,7 @@ export interface Order {
   order_number: string;
   canteen_id: string;
   canteen_name?: string | null;
-  counter_id: string;
+  counter_id?: string | null;
   counter_name?: string | null;
   kitchen_id?: string | null;
   is_guest: boolean;
@@ -224,6 +225,16 @@ export interface Order {
   coupon_code?: string | null;
   estimated_prep_minutes: number;
   estimated_pickup_at?: string | null;
+  prep_deadline_at?: string | null;
+  paid_at?: string | null;
+  server_time?: string | null;
+  remaining_seconds?: number | null;
+  is_delayed?: boolean;
+  delayed_at?: string | null;
+  warning_stage?: "warning_10m" | "warning_5m" | "delayed" | null;
+  warning_10_sent_at?: string | null;
+  warning_5_sent_at?: string | null;
+  lifecycle_stage?: "PAYMENT_PENDING" | "QUEUED" | "READY" | "COLLECTED" | "CANCELLED" | string;
   delayed_minutes: number;
   delay_reason?: string | null;
   is_priority?: boolean;
@@ -237,6 +248,7 @@ export interface Order {
   pickup_token_code?: string | null;
   qr_verification_path?: string | null;
   qr_token_raw?: string | null;
+  kitchen_qr_payload?: string | null;
   guest_access_token?: string | null;
   razorpay_order_id?: string | null;
   razorpay_key_id?: string | null;
@@ -302,6 +314,36 @@ export interface DigitalBoardResponse {
   recently_completed: TokenBoardItem[];
   updated_at: string;
   version?: string | null;
+}
+
+export interface PublicBoardTokenItem {
+  token_code: string;
+  counter_code: string;
+  counter_name: string;
+  canteen_name: string;
+  status: "PREPARING" | "READY" | "COLLECTED" | string;
+  sequence_number: number;
+  ready_at?: string | null;
+  collected_at?: string | null;
+}
+
+export interface PublicBoardCounterColumn {
+  counter_code: string;
+  counter_name: string;
+  canteen_name: string;
+  ready_tokens: PublicBoardTokenItem[];
+  preparing_count: number;
+}
+
+export interface PublicPickupBoardResponse {
+  canteen_id?: string | null;
+  canteen_name: string;
+  counters: PublicBoardCounterColumn[];
+  ready_for_pickup: PublicBoardTokenItem[];
+  now_preparing: PublicBoardTokenItem[];
+  recently_collected: PublicBoardTokenItem[];
+  server_time: string;
+  version: string;
 }
 
 export interface TokenBoardOrderItemDetail {

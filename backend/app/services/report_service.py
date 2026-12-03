@@ -2538,3 +2538,187 @@ def export_report_pdf(report: dict[str, Any]) -> bytes:
     c.showPage()
     c.save()
     return buf.getvalue()
+
+
+def get_live_operations_monitor(
+    db: Session,
+    *,
+    canteen_id: Optional[UUID] = None,
+) -> dict[str, Any]:
+    """
+    100% real-time database operational monitor for cafeteria admins and managers.
+    Reports live order queue state, Counter 1 vs Counter 2 workload balance, delayed SLA count,
+    and today's payment / print / QR scan / notification failure counts. Zero synthetic data.
+    """
+    from app.models.engagement import Notification
+    from app.models.payment import QRVerificationEvent, ReceiptPrintJob
+
+    cache_ns = f"{NS_REPORTS}:{canteen_id}" if canteen_id else NS_REPORTS
+    cache_key = f"live_ops:{canteen_id or 'all'}"
+    hit, cached = cache_manager.get_json(cache_ns, cache_key, l1_ttl=2.0)
+    if hit and isinstance(cached, dict):
+        return cached
+
+    now_utc = datetime.now(timezone.utc)
+    tz = get_college_tz()
+    local_today = today_college()
+    day_start_utc = datetime.combine(local_today, time.min, tzinfo=tz).astimezone(timezone.utc)
+
+    # 1. Active & delayed orders breakdown
+    active_stmt = (
+        select(
+            Order.status,
+            Order.counter_id,
+            Order.is_delayed,
+            Order.prep_deadline_at,
+            Order.estimated_prep_minutes,
+            Order.id,
+        )
+        .where(
+            Order.payment_status == "CONFIRMED",
+            Order.status.in_(("PLACED", "ACCEPTED", "PREPARING", "READY")),
+        )
+    )
+    if canteen_id is not None:
+        active_stmt = active_stmt.where(Order.canteen_id == canteen_id)
+    active_rows = db.execute(active_stmt).all()
+
+    kitchen_queue_count = 0
+    ready_count = 0
+    delayed_count = 0
+    counter_queue_cnt: dict[UUID, int] = {}
+    counter_ready_cnt: dict[UUID, int] = {}
+    counter_prep_mins: dict[UUID, int] = {}
+    active_order_ids: list[UUID] = []
+
+    for st, cnt_id, is_del, deadline_at, est_mins, oid in active_rows:
+        active_order_ids.append(oid)
+        if st == "READY":
+            ready_count += 1
+            if cnt_id:
+                counter_ready_cnt[cnt_id] = counter_ready_cnt.get(cnt_id, 0) + 1
+        else:
+            kitchen_queue_count += 1
+            if cnt_id:
+                counter_queue_cnt[cnt_id] = counter_queue_cnt.get(cnt_id, 0) + 1
+                counter_prep_mins[cnt_id] = counter_prep_mins.get(cnt_id, 0) + int(est_mins or 12)
+            dl_utc = deadline_at.replace(tzinfo=timezone.utc) if (deadline_at and deadline_at.tzinfo is None) else deadline_at
+            if bool(is_del) or (dl_utc is not None and dl_utc <= now_utc):
+                delayed_count += 1
+
+    # Active item units per counter for accurate workload scoring
+    counter_item_units: dict[UUID, int] = {}
+    if active_order_ids:
+        item_rows = db.execute(
+            select(Order.counter_id, func.coalesce(func.sum(OrderItem.quantity), 0))
+            .join(OrderItem, OrderItem.order_id == Order.id)
+            .where(Order.id.in_(active_order_ids), Order.status != "READY")
+            .group_by(Order.counter_id)
+        ).all()
+        for cnt_id, qty in item_rows:
+            if cnt_id:
+                counter_item_units[cnt_id] = int(qty or 0)
+
+    # 2. Collected orders today
+    collected_stmt = select(func.count(Order.id)).where(
+        Order.payment_status == "CONFIRMED",
+        Order.status == "COMPLETED",
+        func.coalesce(Order.completed_at, Order.updated_at) >= day_start_utc,
+    )
+    if canteen_id is not None:
+        collected_stmt = collected_stmt.where(Order.canteen_id == canteen_id)
+    collected_today = int(db.scalar(collected_stmt) or 0)
+
+    # 3. Counter workload breakdown
+    cnt_stmt = (
+        select(Counter.id, Counter.code, Counter.name, Counter.max_queue_capacity, Canteen.name)
+        .join(Canteen, Canteen.id == Counter.canteen_id)
+        .where(Counter.is_active.is_(True), Canteen.is_active.is_(True))
+        .order_by(Canteen.name.asc(), Counter.code.asc())
+    )
+    if canteen_id is not None:
+        cnt_stmt = cnt_stmt.where(Counter.canteen_id == canteen_id)
+    counter_workload = []
+    for cnt_id, cnt_code, cnt_name, max_cap, cname in db.execute(cnt_stmt).all():
+        q_cnt = counter_queue_cnt.get(cnt_id, 0)
+        r_cnt = counter_ready_cnt.get(cnt_id, 0)
+        units = counter_item_units.get(cnt_id, 0)
+        wl_mins = counter_prep_mins.get(cnt_id, 0) + (units * 2)
+        counter_workload.append(
+            {
+                "counter_id": str(cnt_id),
+                "counter_code": cnt_code,
+                "counter_name": cnt_name,
+                "canteen_name": cname,
+                "kitchen_queue_count": q_cnt,
+                "ready_count": r_cnt,
+                "active_item_units": units,
+                "estimated_workload_minutes": wl_mins,
+                "max_queue_capacity": int(max_cap or 25),
+            }
+        )
+
+    # 4. Operational failure counts today
+    pay_fail_stmt = (
+        select(func.count(Payment.id))
+        .join(Order, Order.id == Payment.order_id)
+        .where(
+            Payment.status.in_(("FAILED", "CANCELLED")),
+            Payment.created_at >= day_start_utc,
+        )
+    )
+    if canteen_id is not None:
+        pay_fail_stmt = pay_fail_stmt.where(Order.canteen_id == canteen_id)
+    payment_failures_today = int(db.scalar(pay_fail_stmt) or 0)
+
+    print_fail_stmt = select(func.count(ReceiptPrintJob.id)).where(
+        ReceiptPrintJob.status == "failed",
+        ReceiptPrintJob.created_at >= day_start_utc,
+    )
+    if canteen_id is not None:
+        print_fail_stmt = print_fail_stmt.where(ReceiptPrintJob.canteen_id == canteen_id)
+    print_failures_today = int(db.scalar(print_fail_stmt) or 0)
+
+    print_paused_stmt = select(func.count(ReceiptPrintJob.id)).where(
+        ReceiptPrintJob.status == "paused",
+        ReceiptPrintJob.created_at >= day_start_utc,
+    )
+    if canteen_id is not None:
+        print_paused_stmt = print_paused_stmt.where(ReceiptPrintJob.canteen_id == canteen_id)
+    paused_print_jobs_today = int(db.scalar(print_paused_stmt) or 0)
+
+    qr_fail_stmt = select(func.count(QRVerificationEvent.id)).where(
+        QRVerificationEvent.is_valid.is_(False),
+        QRVerificationEvent.created_at >= day_start_utc,
+    )
+    if canteen_id is not None:
+        qr_fail_stmt = qr_fail_stmt.where(QRVerificationEvent.canteen_id == canteen_id)
+    qr_scan_failures_today = int(db.scalar(qr_fail_stmt) or 0)
+
+    notif_fail_stmt = select(func.count(Notification.id)).where(
+        Notification.delivery_status == "failed",
+        Notification.created_at >= day_start_utc,
+    )
+    if canteen_id is not None:
+        notif_fail_stmt = notif_fail_stmt.where(Notification.canteen_id == canteen_id)
+    notification_failures_today = int(db.scalar(notif_fail_stmt) or 0)
+
+    out = {
+        "canteen_id": str(canteen_id) if canteen_id else None,
+        "service_date": local_today.isoformat(),
+        "server_time": now_utc.isoformat(),
+        "active_orders": kitchen_queue_count + ready_count,
+        "kitchen_queue_orders": kitchen_queue_count,
+        "ready_orders": ready_count,
+        "collected_orders_today": collected_today,
+        "delayed_orders": delayed_count,
+        "counter_workload": counter_workload,
+        "workload_formula": "SUM(estimated_prep_minutes) + SUM(active_item_units * 2)",
+        "payment_failures_today": payment_failures_today,
+        "print_failures_today": print_failures_today,
+        "paused_print_jobs_today": paused_print_jobs_today,
+        "qr_scan_failures_today": qr_scan_failures_today,
+        "notification_failures_today": notification_failures_today,
+    }
+    cache_manager.set_json(cache_ns, cache_key, out, ttl_seconds=3, l1_ttl=2.0)
+    return out

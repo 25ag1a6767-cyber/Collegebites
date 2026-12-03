@@ -73,6 +73,11 @@ def build_user_out(
     roles, perms, assigned_canteen_id = (
         preloaded_rbac if preloaded_rbac is not None else load_user_roles_and_permissions(db, user.id)
     )
+    assigned_counter_id: Optional[UUID] = None
+    if user.user_kind != "customer":
+        staff_prof = db.scalar(select(StaffProfile).where(StaffProfile.user_id == user.id))
+        if staff_prof:
+            assigned_counter_id = staff_prof.assigned_counter_id
     return UserOut(
         id=user.id,
         email=user.email,
@@ -84,6 +89,7 @@ def build_user_out(
         roles=sorted(roles),
         permissions=sorted(perms),
         assigned_canteen_id=assigned_canteen_id,
+        assigned_counter_id=assigned_counter_id,
         created_at=user.created_at,
     )
 
