@@ -32,15 +32,22 @@ export function playOrderAlertChime(urgent = false): void {
   }
 }
 
-export async function showBrowserNotification(title: string, body: string, urlPath = "/orders"): Promise<void> {
+export async function showBrowserNotification(
+  title: string,
+  body: string,
+  urlPath = "/orders",
+  tag?: string
+): Promise<void> {
   if (typeof window === "undefined" || !("Notification" in window)) return;
   if (Notification.permission !== "granted") return;
+  const dedupTag = tag || `cb:${urlPath}:${title}`.slice(0, 120);
   try {
     if ("serviceWorker" in navigator) {
       const reg = await navigator.serviceWorker.getRegistration();
       if (reg) {
         await reg.showNotification(title, {
           body,
+          tag: dedupTag,
           icon: "/icons/icon-192.png",
           badge: "/icons/icon-192.png",
           data: { url: urlPath },
@@ -48,7 +55,7 @@ export async function showBrowserNotification(title: string, body: string, urlPa
         return;
       }
     }
-    new Notification(title, { body, icon: "/icons/icon-192.png" });
+    new Notification(title, { body, tag: dedupTag, icon: "/icons/icon-192.png" });
   } catch {
     // browser notification blocked
   }

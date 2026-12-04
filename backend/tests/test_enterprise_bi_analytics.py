@@ -101,7 +101,7 @@ def test_enterprise_bi_all_seven_sections_filters_drilldowns_and_cache_invalidat
     assert (
         client.post(
             "/api/v1/pickup/handover",
-            headers=pickup["headers"],
+            headers=manager["headers"],
             json={"order_id": paid_order["id"], "counter_id": paid_order.get("counter_id") or counter["id"], "verification_method": "qr_scan"},
         ).status_code
         == 200

@@ -34,7 +34,7 @@ export const MyOrdersPage: React.FC = () => {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { pushToast } = useToast();
-  const { user, setSelectedCanteen } = useAppStore();
+  const { user, guestOrderTokens, saveGuestOrderToken, setSelectedCanteen } = useAppStore();
   const isOnline = useOfflineStore((s) => s.isOnline);
 
   const [viewMode, setViewMode] = useState<"receipts" | "orders">("receipts");
@@ -42,6 +42,9 @@ export const MyOrdersPage: React.FC = () => {
   const [historySearch, setHistorySearch] = useState("");
   const [selectedReceipt, setSelectedReceipt] = useState<ReceiptSnapshot | null>(null);
   const [loadingReceiptId, setLoadingReceiptId] = useState<string | null>(null);
+  const [guestLookupOrderNo, setGuestLookupOrderNo] = useState("");
+  const [guestLookupContact, setGuestLookupContact] = useState("");
+  const [guestLookupBusy, setGuestLookupBusy] = useState(false);
 
   const { data: orders = [], isLoading: ordersLoading } = useQuery<Order[]>({
     queryKey: ["my-orders", user?.id],
@@ -61,42 +64,12 @@ export const MyOrdersPage: React.FC = () => {
 
   const handleReorder = async (o: Order) => {
     try {
-      let added = 0;
-      const skipped: string[] = [];
-      for (const it of o.items) {
-        if (!it.food_item_id) continue;
-        const addons: { addon_id: string; quantity: number }[] = [];
-        let spiceLevel: string | null = null;
-        let sugarLevel: string | null = null;
-        const removedIngredients: string[] = [];
-        for (const c of it.customizations || []) {
-          if (c.customization_type === "addon" && c.addon_id) {
-            addons.push({ addon_id: c.addon_id, quantity: c.quantity || 1 });
-          } else if (c.customization_type === "spice") {
-            spiceLevel = c.option_value;
-          } else if (c.customization_type === "sugar") {
-            sugarLevel = c.option_value;
-          } else if (c.customization_type === "remove_ingredient") {
-            removedIngredients.push(c.option_value);
-          }
-        }
-        try {
-          await api.post("/carts/items", {
-            canteen_id: o.canteen_id,
-            food_item_id: it.food_item_id,
-            variant_id: it.variant_id || null,
-            quantity: it.quantity,
-            spice_level: spiceLevel,
-            sugar_level: sugarLevel,
-            removed_ingredients: removedIngredients,
-            addons,
-            special_instructions: it.special_instructions || null,
-          });
-          added += 1;
-        } catch {
-          skipped.push(it.item_name);
-        }
-      }
+      const res = await api.post<{
+        added_count: number;
+        skipped_items?: { item_name: string; reason: string }[];
+      }>(`/orders/${o.id}/reorder`, {});
+      const added = Number(res.data?.added_count || 0);
+      const skipped = res.data?.skipped_items || [];
       if (added === 0) {
         pushToast("No reorderable menu items are currently available for this order", "error");
         return;
@@ -104,7 +77,9 @@ export const MyOrdersPage: React.FC = () => {
       setSelectedCanteen(o.canteen_id);
       qc.invalidateQueries({ queryKey: ["cart", o.canteen_id] });
       pushToast(
-        skipped.length > 0 ? `Added ${added} item(s). Unavailable: ${skipped.join(", ")}` : "Items added back to cart!",
+        skipped.length > 0
+          ? `Added ${added} item(s). Unavailable: ${skipped.map((s) => s.item_name).join(", ")}`
+          : "Items added back to cart at current menu prices!",
         skipped.length > 0 ? "info" : "success"
       );
       navigate("/checkout");
@@ -142,25 +117,92 @@ export const MyOrdersPage: React.FC = () => {
   };
 
   if (!user) {
+    const savedGuestEntries = Object.entries(guestOrderTokens || {});
+    const handleGuestLookup = async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!guestLookupOrderNo.trim() || !guestLookupContact.trim()) return;
+      setGuestLookupBusy(true);
+      try {
+        const res = await api.post<Order[]>("/orders/guest/lookup", {
+          order_number: guestLookupOrderNo.trim().toUpperCase(),
+          guest_contact: guestLookupContact.trim(),
+        });
+        const match = (res.data || [])[0];
+        if (!match) {
+          pushToast("No matching guest order found for that order number and contact.", "error");
+          return;
+        }
+        if (match.guest_access_token) {
+          saveGuestOrderToken(match.order_number, match.guest_access_token);
+        }
+        navigate(`/orders/${encodeURIComponent(match.order_number)}`);
+      } catch (err) {
+        pushToast(getApiError(err, "Could not locate guest order"), "error");
+      } finally {
+        setGuestLookupBusy(false);
+      }
+    };
     return (
-      <div className="mx-auto max-w-2xl px-4 py-14">
-        <Card className="p-8 text-center space-y-4">
+      <div className="mx-auto max-w-2xl px-4 py-10 space-y-5">
+        <Card className="p-6 sm:p-8 text-center space-y-4">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#fdf8f0] border border-[#76010d]/20 text-[#76010d]">
             <Lock className="h-6 w-6" />
           </div>
           <h1 className="text-2xl font-extrabold text-slate-900">Sign In to Access My Orders &amp; Receipts</h1>
           <p className="text-sm text-slate-600 max-w-md mx-auto">
-            Order tokens and receipts in CollegeBites are strictly private to each student account. Public token lists
-            are disabled to protect student order and payment privacy.
+            Order tokens and receipts in CollegeBites are strictly private to each customer account. Sign in to view
+            your complete history, or look up a guest order below.
           </p>
-          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
             <Link to="/login">
               <Button>Sign In to View My Receipts</Button>
             </Link>
             <Link to="/register">
-              <Button variant="outline">Create Student Account</Button>
+              <Button variant="outline">Create Account</Button>
             </Link>
           </div>
+        </Card>
+
+        {savedGuestEntries.length > 0 && (
+          <Card className="p-5 space-y-3">
+            <h2 className="text-sm font-extrabold text-slate-900">Recent Guest Orders on This Device</h2>
+            <div className="space-y-2">
+              {savedGuestEntries.map(([ordNo]) => (
+                <div key={ordNo} className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2 text-xs">
+                  <span className="font-mono font-bold text-slate-900">{ordNo}</span>
+                  <Link to={`/orders/${encodeURIComponent(ordNo)}`}>
+                    <Button size="sm" variant="outline">
+                      Track &amp; Receipt <ArrowRight className="h-3.5 w-3.5" />
+                    </Button>
+                  </Link>
+                </div>
+              ))}
+            </div>
+          </Card>
+        )}
+
+        <Card className="p-5 space-y-3">
+          <h2 className="text-sm font-extrabold text-slate-900">Track a Guest Order</h2>
+          <p className="text-xs text-slate-500">
+            Enter your Order Number and the mobile number or email used during guest checkout.
+          </p>
+          <form onSubmit={handleGuestLookup} className="grid gap-2.5 sm:grid-cols-3">
+            <Input
+              required
+              value={guestLookupOrderNo}
+              onChange={(e) => setGuestLookupOrderNo(e.target.value)}
+              placeholder="Order # (e.g. CB-2026...)"
+            />
+            <Input
+              required
+              value={guestLookupContact}
+              onChange={(e) => setGuestLookupContact(e.target.value)}
+              placeholder="Mobile number or email"
+            />
+            <Button type="submit" disabled={guestLookupBusy}>
+              {guestLookupBusy ? "Searching..." : "Find Guest Order"}
+            </Button>
+          </form>
         </Card>
       </div>
     );
@@ -245,7 +287,7 @@ export const MyOrdersPage: React.FC = () => {
             Showing verified private receipts belonging only to your account
           </div>
         )}
-        <div className="relative w-64">
+        <div className="relative w-full sm:w-64">
           <Input
             value={historySearch}
             onChange={(e) => setHistorySearch(e.target.value)}

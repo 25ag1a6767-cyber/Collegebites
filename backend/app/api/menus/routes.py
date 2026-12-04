@@ -175,6 +175,35 @@ def get_item(item_id: UUID, request: Request, response: Response, db: Session = 
     return data
 
 
+@router.get("/items/{item_id}/sales-history")
+def get_item_sales_history(
+    item_id: UUID,
+    days: int = Query(default=30, ge=1, le=365),
+    principal: AuthenticatedPrincipal = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER, ROLE_INVENTORY_MANAGER)
+    ),
+    db: Session = Depends(get_db),
+):
+    data = menu_service.get_food_item_sales_history(db, item_id, days=days)
+    enforce_canteen_scope(principal, UUID(data["canteen_id"]))
+    return data
+
+
+@router.post("/canteens/{canteen_id}/recalculate-popularity")
+def recalculate_popularity(
+    canteen_id: UUID,
+    days: int = Query(default=30, ge=1, le=365),
+    principal: AuthenticatedPrincipal = Depends(
+        require_roles(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER)
+    ),
+    db: Session = Depends(get_db),
+):
+    enforce_canteen_scope(principal, canteen_id)
+    res = menu_service.recalculate_item_popularity_scores(db, canteen_id=canteen_id, days=days)
+    db.commit()
+    return res
+
+
 @router.post("/items", response_model=FoodItemOut, status_code=status.HTTP_201_CREATED)
 def create_item(
     payload: FoodItemCreate,

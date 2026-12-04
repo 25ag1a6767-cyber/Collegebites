@@ -83,6 +83,7 @@ export const CommandCenterPage: React.FC = () => {
 
   // Governance override
   const [govReason, setGovReason] = useState("");
+  const [incResolutionMap, setIncResolutionMap] = useState<Record<string, string>>({});
 
   const qCanteen = selectedCanteenId ? `?canteen_id=${selectedCanteenId}` : "";
 
@@ -147,6 +148,12 @@ export const CommandCenterPage: React.FC = () => {
     queryKey: ["cc-resources", selectedCanteenId],
     enabled: tab === "ai_rca" && isManager,
     queryFn: async () => (await api.get(`/command-center/resource-allocation${qCanteen}`)).data,
+  });
+
+  const { data: unifiedRecs, refetch: refetchUnifiedRecs } = useQuery<any>({
+    queryKey: ["cc-unified-recs", selectedCanteenId],
+    enabled: tab === "ai_rca",
+    queryFn: async () => (await api.get(`/campus-intelligence/recommendations${qCanteen}`)).data,
   });
 
   const { data: mapData, refetch: refetchMap } = useQuery<any>({
@@ -388,10 +395,18 @@ export const CommandCenterPage: React.FC = () => {
                       <Select value={incCategory} onChange={(e) => setIncCategory(e.target.value)}>
                         <option value="order_delay">Order Delay</option>
                         <option value="stock_shortage">Stock Shortage</option>
+                        <option value="inventory_discrepancy">Inventory Discrepancy</option>
                         <option value="payment_failure">Payment Failure</option>
+                        <option value="settlement_mismatch">Settlement Mismatch</option>
                         <option value="printer_failure">Printer Failure</option>
                         <option value="qr_failure">QR Failure</option>
                         <option value="kitchen_bottleneck">Kitchen Bottleneck</option>
+                        <option value="notification_failure">Notification Failure</option>
+                        <option value="seating_congestion">Seating Congestion</option>
+                        <option value="automation_failure">Automation Failure</option>
+                        <option value="system_outage">System Outage</option>
+                        <option value="security_alert">Security Alert</option>
+                        <option value="food_safety">Food Safety</option>
                       </Select>
                       <Select value={incSeverity} onChange={(e) => setIncSeverity(e.target.value)}>
                         <option value="low">Low</option>
@@ -404,16 +419,109 @@ export const CommandCenterPage: React.FC = () => {
                     <Input required value={incDesc} onChange={(e) => setIncDesc(e.target.value)} placeholder="Observed operational details..." />
                     <Button type="submit" size="sm" variant="primary" disabled={busy}>Log Incident</Button>
                   </form>
-                  <div className="space-y-1.5 max-h-44 overflow-y-auto pt-2 border-t border-slate-100">
-                    {incidents.slice(0, 8).map((inc: any) => (
-                      <div key={inc.id} className="rounded-lg border border-slate-200 p-2 text-xs flex items-center justify-between gap-2">
-                        <div>
-                          <div className="font-bold text-slate-900">{inc.incident_code} • {inc.title}</div>
-                          <div className="text-[11px] text-slate-500">{inc.category} • {inc.severity}</div>
+                  <div className="space-y-2 max-h-64 overflow-y-auto pt-2 border-t border-slate-100">
+                    {incidents.slice(0, 10).map((inc: any) => {
+                      const isClosedOrResolved = inc.status === "resolved" || inc.status === "closed";
+                      return (
+                        <div key={inc.id} className="rounded-lg border border-slate-200 p-2.5 text-xs space-y-2">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-900">{inc.incident_code} • {inc.title}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {inc.category.replace(/_/g, " ")} • {inc.severity}
+                                {inc.acknowledged_at ? " • Ack" : ""}
+                              </div>
+                            </div>
+                            <Badge tone={isClosedOrResolved ? "green" : inc.status === "acknowledged" ? "blue" : "amber"}>
+                              {inc.status}
+                            </Badge>
+                          </div>
+                          {inc.resolution_notes && (
+                            <div className="text-[11px] text-emerald-800 bg-emerald-50 rounded px-2 py-1">
+                              Resolution: {inc.resolution_notes}
+                            </div>
+                          )}
+                          {isManager && !isClosedOrResolved && (
+                            <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                              <Input
+                                value={incResolutionMap[inc.id] || ""}
+                                onChange={(e) => setIncResolutionMap((prev) => ({ ...prev, [inc.id]: e.target.value }))}
+                                placeholder="Resolution note (required to resolve)..."
+                              />
+                              <div className="flex flex-wrap gap-1.5">
+                                {inc.status === "open" && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={busy}
+                                    onClick={async () => {
+                                      setBusy(true);
+                                      try {
+                                        await api.patch(`/command-center/incidents/${inc.id}`, { status: "acknowledged" });
+                                        refetchIncidents();
+                                        refetchUnified();
+                                        pushToast(`Incident ${inc.incident_code} acknowledged`, "info");
+                                      } catch (err) {
+                                        pushToast(getApiError(err), "error");
+                                      } finally {
+                                        setBusy(false);
+                                      }
+                                    }}
+                                  >
+                                    Acknowledge
+                                  </Button>
+                                )}
+                                {inc.status !== "investigating" && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={busy}
+                                    onClick={async () => {
+                                      setBusy(true);
+                                      try {
+                                        await api.patch(`/command-center/incidents/${inc.id}`, { status: "investigating" });
+                                        refetchIncidents();
+                                        pushToast(`Incident ${inc.incident_code} marked investigating`, "info");
+                                      } catch (err) {
+                                        pushToast(getApiError(err), "error");
+                                      } finally {
+                                        setBusy(false);
+                                      }
+                                    }}
+                                  >
+                                    Investigate
+                                  </Button>
+                                )}
+                                <Button
+                                  size="sm"
+                                  variant="success"
+                                  disabled={busy || !(incResolutionMap[inc.id] || "").trim()}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      await api.patch(`/command-center/incidents/${inc.id}`, {
+                                        status: "resolved",
+                                        resolution_notes: (incResolutionMap[inc.id] || "").trim(),
+                                      });
+                                      setIncResolutionMap((prev) => ({ ...prev, [inc.id]: "" }));
+                                      refetchIncidents();
+                                      refetchUnified();
+                                      pushToast(`Incident ${inc.incident_code} resolved`, "success");
+                                    } catch (err) {
+                                      pushToast(getApiError(err), "error");
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                >
+                                  Resolve
+                                </Button>
+                              </div>
+                            </div>
+                          )}
                         </div>
-                        <Badge tone={inc.status === "resolved" || inc.status === "closed" ? "green" : "amber"}>{inc.status}</Badge>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </Card>
               </div>
@@ -836,6 +944,47 @@ export const CommandCenterPage: React.FC = () => {
               ))}
             </div>
             {resources?.governance_notice && <p className="text-[11px] text-slate-500">{resources.governance_notice}</p>}
+          </Card>
+
+          {/* Unified AI Operational Recommendations (Read-Only Decision Support) */}
+          <Card className="p-5 space-y-3 lg:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                <Bot className="h-4 w-4 text-[#76010d]" /> Unified AI Operational Recommendations (Read-Only Advisory)
+              </h2>
+              <Button size="sm" variant="outline" onClick={() => refetchUnifiedRecs()}>
+                <RefreshCw className="h-3.5 w-3.5" /> Refresh
+              </Button>
+            </div>
+            {(unifiedRecs?.recommendations || []).length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+                No actionable operational anomalies detected from verified historical records right now.
+              </div>
+            ) : (
+              <div className="grid gap-3 md:grid-cols-2">
+                {(unifiedRecs?.recommendations || []).map((rec: any) => (
+                  <div key={rec.id} className="rounded-xl border border-slate-200 bg-white p-3.5 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900 capitalize">{String(rec.category || "").replace(/_/g, " ")}</span>
+                      <div className="flex items-center gap-1">
+                        <Badge tone={rec.severity === "high" || rec.severity === "critical" ? "red" : rec.severity === "warning" ? "amber" : "blue"}>
+                          {rec.severity}
+                        </Badge>
+                        <Badge tone="slate">conf: {rec.confidence}</Badge>
+                      </div>
+                    </div>
+                    <div className="font-semibold text-slate-800">{rec.what_detected}</div>
+                    <div className="text-emerald-800 bg-emerald-50 rounded-lg px-2.5 py-1.5">
+                      <strong>Suggested action:</strong> {rec.suggested_action}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      <strong>Limitations:</strong> {rec.data_limitations}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {unifiedRecs?.disclaimer && <p className="text-[11px] text-slate-500">{unifiedRecs.disclaimer}</p>}
           </Card>
         </div>
       )}

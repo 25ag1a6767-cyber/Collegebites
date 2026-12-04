@@ -14,7 +14,7 @@ from app.models.auth import StaffProfile, User
 from app.models.college import Canteen, CollegeHoliday, Counter, Kitchen
 from app.models.menu import FoodItem
 from app.models.order import Order, OrderItem, OrderStatusHistory, PickupSlot
-from app.models.payment import PickupToken
+from app.models.payment import PickupToken, Receipt
 from app.models.staff import StaffAttendance
 from app.services.audit_service import record_audit_log
 from app.services.college_service import ACTIVE_CROWD_STATUSES, compute_canteen_live_status, get_college_config_snapshot
@@ -28,14 +28,22 @@ WARNING_5_THRESHOLD_SECONDS = 300
 _COUNTER_ASSIGN_THREAD_LOCK = threading.Lock()
 
 
+STARVATION_PROMOTION_MINUTES = 15
+
+
 def _queue_sort_key(order: Order) -> tuple:
+    now_utc = datetime.now(timezone.utc)
     anchor = order.confirmed_at or order.created_at
     if anchor and anchor.tzinfo is None:
         anchor = anchor.replace(tzinfo=timezone.utc)
     created = order.created_at
     if created and created.tzinfo is None:
         created = created.replace(tzinfo=timezone.utc)
-    return (0 if order.is_priority else 1, anchor, created, str(order.id))
+    # Anti-starvation: orders waiting >= 15 min (or already delayed) promote into the priority tier
+    wait_mins = max(0.0, (now_utc - anchor).total_seconds() / 60.0) if anchor else 0.0
+    starvation_protected = bool(order.is_delayed or wait_mins >= STARVATION_PROMOTION_MINUTES)
+    tier = 0 if (order.is_priority or starvation_protected) else 1
+    return (tier, anchor, created, str(order.id))
 
 
 def _canteen_on_duty_staff_count(db: Session, canteen_id: UUID) -> int:
@@ -480,6 +488,22 @@ def evaluate_order_sla_and_warnings(
                             notify_order_sla_delayed(db, o)
                         except Exception:
                             pass
+                    try:
+                        from app.services.command_center_service import record_auto_incident
+
+                        record_auto_incident(
+                            db,
+                            canteen_id=o.canteen_id,
+                            category="order_delay",
+                            severity="medium",
+                            title=f"Order {o.order_number} exceeded 30-min SLA target",
+                            description=f"Order {o.order_number} crossed preparation deadline at {deadline.isoformat()} while in status {o.status}.",
+                            evidence={"order_number": o.order_number, "status": o.status, "prep_deadline_at": deadline.isoformat()},
+                            related_entity_type="order",
+                            related_entity_id=o.order_number,
+                        )
+                    except Exception:
+                        pass
                     triggered += 1
                     needs_commit = True
             continue
@@ -590,9 +614,23 @@ def sweep_active_order_sla_deadlines(
         stmt = stmt.where(Order.canteen_id == canteen_id)
     orders = list(db.scalars(stmt).all())
     triggered = evaluate_order_sla_and_warnings(db, orders, now=cur, emit_notifications=True)
+    # Anti-starvation: automatically escalate overdue orders across active canteens
+    escalated_total = 0
+    try:
+        target_cids = (
+            [canteen_id]
+            if canteen_id is not None
+            else list(db.scalars(select(Canteen.id).where(Canteen.is_active.is_(True))).all())
+        )
+        for cid in target_cids:
+            esc = escalate_overdue_orders(db, cid, actor_user_id=actor_user_id)
+            escalated_total += int(esc.get("escalated_count", 0))
+    except Exception:
+        pass
     summary: dict[str, Any] = {
         "checked_orders": len(orders),
         "events_triggered": triggered,
+        "escalated_orders": escalated_total,
         "executed_at": cur.isoformat(),
         "trigger": trigger,
     }
@@ -736,6 +774,12 @@ def assign_order_counter(
     token_row = db.scalar(select(PickupToken).where(PickupToken.order_id == order.id).with_for_update())
     if token_row:
         token_row.counter_id = counter.id
+    receipt_row = db.scalar(select(Receipt).where(Receipt.order_id == order.id).with_for_update())
+    if receipt_row and isinstance(receipt_row.receipt_snapshot, dict):
+        updated_snap = dict(receipt_row.receipt_snapshot)
+        updated_snap["counter_name"] = counter.name
+        updated_snap["counter_code"] = counter.code
+        receipt_row.receipt_snapshot = updated_snap
 
     record_audit_log(
         db,

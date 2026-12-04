@@ -57,3 +57,19 @@ def scheduled_backup_and_reconcile_task() -> dict:
     """Run automated financial reconciliation and encrypted database backup when due."""
     with SessionLocal() as db:
         return run_scheduled_maintenance(db, trigger="celery_schedule")
+
+
+@celery_app.task
+def daily_closing_report_task() -> dict:
+    """Generate the authoritative end-of-day closing summary and refresh menu popularity scores."""
+    from sqlalchemy import select
+    from app.models.college import Canteen
+    from app.services import command_center_service, menu_service
+
+    with SessionLocal() as db:
+        closing = command_center_service.ensure_daily_closing_report_if_due(db, force=True)
+        updated = 0
+        for canteen in db.scalars(select(Canteen).where(Canteen.is_active.is_(True))).all():
+            res = menu_service.recalculate_item_popularity_scores(db, canteen.id)
+            updated += int(res.get("updated_items", 0))
+        return {"closing": closing, "popularity_items_updated": updated}

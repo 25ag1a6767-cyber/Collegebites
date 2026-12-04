@@ -96,6 +96,25 @@ def _schema_needs_sync(insp) -> bool:
         qr_cols = {c["name"] for c in insp.get_columns("order_qr_codes")}
         if any(col not in qr_cols for col in _REQUIRED_QR_COLS):
             return True
+    if insp.has_table("operational_incidents"):
+        inc_cols = {c["name"] for c in insp.get_columns("operational_incidents")}
+        if "acknowledged_at" not in inc_cols or "acknowledged_by_user_id" not in inc_cols:
+            return True
+    if insp.has_table("reviews"):
+        rev_col_info = insp.get_columns("reviews")
+        rev_cols = {c["name"] for c in rev_col_info}
+        if any(col not in rev_cols for col in ("category", "sentiment", "sentiment_score", "is_anonymous")):
+            return True
+        if any(c["name"] == "food_item_id" and c.get("nullable") is False for c in rev_col_info):
+            return True
+    if insp.has_table("stock_movements"):
+        sm_idx = {i["name"] for i in insp.get_indexes("stock_movements")}
+        if "uq_stock_movement_order_deduct" not in sm_idx:
+            return True
+    if insp.has_table("notifications"):
+        nf_idx = {i["name"] for i in insp.get_indexes("notifications")}
+        if "uq_notifications_dedup_key" not in nf_idx:
+            return True
     return False
 
 
@@ -334,6 +353,71 @@ def _apply_idempotent_ddl(target_engine: Engine) -> None:
                         """
                     ),
                     {"id": _new_id(), "rid": role_id, "pid": perm_id, "now": now},
+                )
+
+        # 6. Sync Master Ecosystem schema upgrades (migration 4c5d6e7f8a9b)
+        bool_false = "FALSE" if dialect == "postgresql" else "0"
+        if insp.has_table("operational_incidents"):
+            inc_cols = {c["name"] for c in insp.get_columns("operational_incidents")}
+            for col_name, col_def in (
+                ("acknowledged_at", ts_type),
+                ("acknowledged_by_user_id", f"{uuid_type} REFERENCES users(id) ON DELETE SET NULL"),
+            ):
+                if col_name not in inc_cols:
+                    if dialect == "postgresql":
+                        conn.execute(text(f"ALTER TABLE operational_incidents ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE operational_incidents ADD COLUMN {col_name} {col_def}"))
+
+        if insp.has_table("reviews"):
+            rev_col_info = insp.get_columns("reviews")
+            rev_cols = {c["name"] for c in rev_col_info}
+            if dialect == "postgresql" and any(c["name"] == "food_item_id" and c.get("nullable") is False for c in rev_col_info):
+                conn.execute(text("ALTER TABLE reviews ALTER COLUMN food_item_id DROP NOT NULL"))
+            for col_name, col_def in (
+                ("category", "VARCHAR(32) NOT NULL DEFAULT 'food_quality'"),
+                ("sentiment", "VARCHAR(16)"),
+                ("sentiment_score", "DOUBLE PRECISION" if dialect == "postgresql" else "REAL"),
+                ("is_anonymous", f"BOOLEAN NOT NULL DEFAULT {bool_false}"),
+            ):
+                if col_name not in rev_cols:
+                    if dialect == "postgresql":
+                        conn.execute(text(f"ALTER TABLE reviews ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE reviews ADD COLUMN {col_name} {col_def}"))
+
+        if insp.has_table("stock_movements"):
+            _ensure_indexes(
+                conn,
+                [
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_movement_order_deduct ON stock_movements (inventory_item_id, reference_type, reference_id) WHERE reference_type = 'order' AND movement_type = 'order_deduct'",
+                ],
+            )
+
+        if insp.has_table("notifications"):
+            notif_cols = {c["name"] for c in insp.get_columns("notifications")}
+            if "dedup_key" in notif_cols:
+                dups = conn.execute(
+                    text(
+                        """
+                        SELECT dedup_key FROM notifications
+                        WHERE dedup_key IS NOT NULL
+                        GROUP BY dedup_key HAVING COUNT(*) > 1
+                        """
+                    )
+                ).fetchall()
+                for (dkey,) in dups:
+                    rows = conn.execute(
+                        text("SELECT id FROM notifications WHERE dedup_key = :dk ORDER BY created_at DESC"),
+                        {"dk": dkey},
+                    ).fetchall()
+                    for (dup_id,) in rows[1:]:
+                        conn.execute(text("UPDATE notifications SET dedup_key = NULL WHERE id = :nid"), {"nid": dup_id})
+                _ensure_indexes(
+                    conn,
+                    [
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_notifications_dedup_key ON notifications (dedup_key) WHERE dedup_key IS NOT NULL",
+                    ],
                 )
 
 

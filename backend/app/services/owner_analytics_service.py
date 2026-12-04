@@ -13,6 +13,7 @@ Strict financial & data-integrity guarantees:
 
 from __future__ import annotations
 
+import io
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
@@ -315,6 +316,8 @@ def get_owner_overview(db: Session) -> dict[str, Any]:
 
     hourly_rev: dict[int, Decimal] = {h: Decimal("0.00") for h in range(24)}
     hourly_cnt: dict[int, int] = {h: 0 for h in range(24)}
+    last7_hourly_rev: dict[int, Decimal] = {h: Decimal("0.00") for h in range(24)}
+    last7_hourly_cnt: dict[int, int] = {h: 0 for h in range(24)}
     last7_map: dict[date, dict[str, Any]] = {
         last_7_start + timedelta(days=i): {"revenue": Decimal("0.00"), "orders": 0}
         for i in range(7)
@@ -349,6 +352,9 @@ def get_owner_overview(db: Session) -> dict[str, Any]:
         if local_d in last7_map:
             last7_map[local_d]["revenue"] += amt
             last7_map[local_d]["orders"] += 1
+            hr7 = local_dt.hour
+            last7_hourly_rev[hr7] += amt
+            last7_hourly_cnt[hr7] += 1
 
     # All-time verified paid totals (completed orders & overall AOV) in 1 lightweight SQL aggregate
     all_filters, _ = _verified_sale_filters(vp)
@@ -456,6 +462,80 @@ def get_owner_overview(db: Session) -> dict[str, Any]:
     ).one()
     failed_today_count = int(failed_today_row[0] or 0)
     failed_today_amount = _round_money(failed_today_row[1])
+
+    # Peak ordering hour (ranked strictly by order count, ties broken by revenue)
+    peak_source_cnt = hourly_cnt if today_orders > 0 else last7_hourly_cnt
+    peak_source_rev = hourly_rev if today_orders > 0 else last7_hourly_rev
+    peak_period_label = "Today" if today_orders > 0 else "Last 7 days"
+    peak_has_data = any(v > 0 for v in peak_source_cnt.values())
+    if peak_has_data:
+        best_peak_h = max(
+            range(24),
+            key=lambda h: (peak_source_cnt[h], float(peak_source_rev[h]), -h),
+        )
+        peak_ordering_hour = {
+            "hour": best_peak_h,
+            "label": _format_hour_label(best_peak_h),
+            "orders_count": peak_source_cnt[best_peak_h],
+            "revenue": _round_money(peak_source_rev[best_peak_h]),
+            "period_label": peak_period_label,
+            "has_data": True,
+        }
+    else:
+        peak_ordering_hour = {
+            "hour": None,
+            "label": None,
+            "orders_count": 0,
+            "revenue": None,
+            "period_label": "No data available",
+            "has_data": False,
+        }
+
+    # Payment success rate & order completion rate (exact DB formulas, no division by zero)
+    total_pay_attempts = all_verified_orders + failed_all_count
+    pay_success_rate = (
+        round((all_verified_orders / total_pay_attempts) * 100.0, 1) if total_pay_attempts > 0 else None
+    )
+    today_pay_attempts = today_orders + failed_today_count
+    today_pay_success_rate = (
+        round((today_orders / today_pay_attempts) * 100.0, 1) if today_pay_attempts > 0 else None
+    )
+    order_completion_rate = (
+        round((total_completed_all / all_verified_orders) * 100.0, 1) if all_verified_orders > 0 else None
+    )
+    today_completion_rate = (
+        round((today_completed / today_orders) * 100.0, 1) if today_orders > 0 else None
+    )
+
+    # Anonymized active customer count (distinct registered customer_id only — zero PII exposed)
+    cust_30d_filters, _ = _verified_sale_filters(vp, last_30_start_dt, today_end_dt)
+    active_customers_today = int(
+        db.scalar(
+            select(func.count(func.distinct(Order.customer_id)))
+            .join(vp, vp.c.order_id == Order.id)
+            .where(*today_filters, Order.customer_id.is_not(None))
+        )
+        or 0
+    )
+    cust_30d_counts = db.execute(
+        select(Order.customer_id, func.count(Order.id))
+        .join(vp, vp.c.order_id == Order.id)
+        .where(*cust_30d_filters, Order.customer_id.is_not(None))
+        .group_by(Order.customer_id)
+    ).all()
+    active_customers_30d = len(cust_30d_counts)
+    repeat_customers_30d = sum(1 for _, cnt in cust_30d_counts if int(cnt or 0) >= 2)
+    repeat_rate_30d = (
+        round((repeat_customers_30d / active_customers_30d) * 100.0, 1) if active_customers_30d > 0 else None
+    )
+    guest_orders_30d = int(
+        db.scalar(
+            select(func.count(Order.id))
+            .join(vp, vp.c.order_id == Order.id)
+            .where(*cust_30d_filters, Order.is_guest.is_(True))
+        )
+        or 0
+    )
 
     # Today's hourly sales chart (clean cafeteria window 8 AM – 9 PM expanded if earlier/later orders exist)
     active_hours = [h for h in range(24) if hourly_cnt[h] > 0]
@@ -568,6 +648,29 @@ def get_owner_overview(db: Session) -> dict[str, Any]:
                 "today_amount": failed_today_amount if failed_today_count > 0 else None,
                 "excluded_from_revenue": True,
                 "has_data": failed_all_count > 0,
+            },
+            "peak_ordering_hour": peak_ordering_hour,
+            "payment_success_rate": {
+                "rate_percent": pay_success_rate,
+                "today_rate_percent": today_pay_success_rate,
+                "confirmed_count": all_verified_orders,
+                "failed_count": failed_all_count,
+                "has_data": total_pay_attempts > 0,
+            },
+            "order_completion_rate": {
+                "rate_percent": order_completion_rate,
+                "today_rate_percent": today_completion_rate,
+                "completed_count": total_completed_all,
+                "paid_orders_count": all_verified_orders,
+                "has_data": all_verified_orders > 0,
+            },
+            "active_customers": {
+                "today_count": active_customers_today,
+                "last_30d_count": active_customers_30d,
+                "repeat_customers_30d": repeat_customers_30d,
+                "repeat_rate_percent": repeat_rate_30d,
+                "guest_orders_30d": guest_orders_30d,
+                "has_data": active_customers_30d > 0 or guest_orders_30d > 0,
             },
         },
         "charts": {
@@ -1391,3 +1494,468 @@ def get_owner_operations_analytics(
     }
     cache_manager.set_json(NS_OWNER_ANALYTICS, cache_key, payload, ttl_seconds=15, l1_ttl=3.0)
     return payload
+
+
+# =============================================================================
+# 7. GET /api/owner/analytics/advanced (Forecasting, Inventory, Waste, Customer Activity)
+# =============================================================================
+def get_owner_advanced_analytics(
+    db: Session,
+    *,
+    preset: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> dict[str, Any]:
+    from app.models.inventory import InventoryItem, StockBatch, StockMovement, WastageRecord
+    from app.models.menu import Ingredient
+    from app.services import forecast_service, waste_service
+
+    rng = resolve_owner_date_range(preset, start_date, end_date)
+    cache_key = f"advanced:{rng['preset']}:{rng['start_date']}:{rng['end_date']}"
+    hit, cached = cache_manager.get_json(NS_OWNER_ANALYTICS, cache_key, l1_ttl=5.0)
+    if hit and isinstance(cached, dict):
+        return cached
+
+    start_d: date = rng["start_date"]
+    end_d: date = rng["end_date"]
+    start_dt: datetime = rng["start_dt"]
+    end_dt: datetime = rng["end_dt"]
+    today_ist = now_college(OWNER_TIMEZONE).date()
+
+    canteens = list(
+        db.scalars(select(Canteen).where(Canteen.is_active.is_(True)).order_by(Canteen.code.asc())).all()
+    )
+
+    # A. Demand Forecasting (strictly read-only summary across active canteens, zero fabrication)
+    forecast_blocks: list[dict[str, Any]] = []
+    for c in canteens:
+        try:
+            fd = forecast_service.get_forecast_dashboard(db, c.id)
+            forecast_blocks.append(
+                {
+                    "canteen_name": c.name,
+                    "status": fd.get("status", "insufficient_data"),
+                    "message": fd.get("message"),
+                    "historical_days_available": fd.get("historical_days_available"),
+                    "minimum_required_days": fd.get("minimum_required_days", 7),
+                    "active_model": fd.get("active_model"),
+                    "next_day_top_items": (fd.get("next_day_forecasts") or [])[:5],
+                    "seven_day_top_items": (fd.get("seven_day_forecasts") or [])[:5],
+                    "potential_shortages": (fd.get("potential_shortages") or [])[:5],
+                }
+            )
+        except Exception:
+            forecast_blocks.append(
+                {
+                    "canteen_name": c.name,
+                    "status": "insufficient_data",
+                    "message": "Forecasting data is currently unavailable.",
+                    "historical_days_available": 0,
+                    "minimum_required_days": 7,
+                    "active_model": None,
+                    "next_day_top_items": [],
+                    "seven_day_top_items": [],
+                    "potential_shortages": [],
+                }
+            )
+
+    # B. Inventory Trends (valuation, alerts, daily consumption trend)
+    inv_rows = db.execute(
+        select(InventoryItem, Ingredient.name)
+        .join(Ingredient, Ingredient.id == InventoryItem.ingredient_id)
+        .where(InventoryItem.is_archived.is_(False))
+    ).all()
+    total_tracked = len(inv_rows)
+    total_valuation = Decimal("0.00")
+    low_stock_items: list[dict[str, Any]] = []
+    inv_ids: list[UUID] = []
+    for inv, ing_name in inv_rows:
+        inv_ids.append(inv.id)
+        qty = Decimal(str(inv.current_quantity or 0))
+        cost = Decimal(str(inv.unit_cost or 0))
+        total_valuation += qty * cost
+        if qty <= Decimal(str(inv.reorder_level or 0)):
+            low_stock_items.append(
+                {
+                    "ingredient_name": ing_name,
+                    "current_quantity": float(qty),
+                    "reorder_level": float(Decimal(str(inv.reorder_level or 0))),
+                    "unit": inv.unit,
+                }
+            )
+    low_stock_items.sort(key=lambda x: x["current_quantity"])
+
+    expiring_cutoff = today_ist + timedelta(days=7)
+    expiring_soon_batches = int(
+        db.scalar(
+            select(func.count(StockBatch.id)).where(
+                StockBatch.remaining_quantity > 0,
+                StockBatch.expiry_date.is_not(None),
+                StockBatch.expiry_date >= today_ist,
+                StockBatch.expiry_date <= expiring_cutoff,
+            )
+        )
+        or 0
+    )
+    expired_batches = int(
+        db.scalar(
+            select(func.count(StockBatch.id)).where(
+                StockBatch.remaining_quantity > 0,
+                StockBatch.expiry_date.is_not(None),
+                StockBatch.expiry_date < today_ist,
+            )
+        )
+        or 0
+    )
+
+    daily_inv_map: dict[date, dict[str, float]] = {
+        start_d + timedelta(days=i): {"consumed_units": 0.0, "restocked_units": 0.0}
+        for i in range(rng["days_count"])
+    }
+    if inv_ids:
+        mv_rows = db.execute(
+            select(StockMovement.created_at, StockMovement.movement_type, StockMovement.quantity_delta)
+            .where(
+                StockMovement.inventory_item_id.in_(inv_ids),
+                StockMovement.created_at >= start_dt,
+                StockMovement.created_at <= end_dt,
+            )
+        ).all()
+        for ts, mtype, delta_raw in mv_rows:
+            ld = _to_ist(ts).date()
+            if ld not in daily_inv_map:
+                continue
+            d_val = abs(float(Decimal(str(delta_raw or 0))))
+            if mtype in ("order_deduct", "order_deduction", "wastage", "damaged", "expired"):
+                daily_inv_map[ld]["consumed_units"] = round(daily_inv_map[ld]["consumed_units"] + d_val, 2)
+            elif mtype in ("purchase", "restock", "opening"):
+                daily_inv_map[ld]["restocked_units"] = round(daily_inv_map[ld]["restocked_units"] + d_val, 2)
+
+    inventory_trends = {
+        "has_data": total_tracked > 0,
+        "total_tracked_ingredients": total_tracked,
+        "total_stock_valuation": _round_money(total_valuation),
+        "low_stock_count": len(low_stock_items),
+        "expiring_soon_batches": expiring_soon_batches,
+        "expired_batches": expired_batches,
+        "low_stock_items": low_stock_items[:8],
+        "daily_movement_trend": [
+            {"date": d.isoformat(), "label": _format_day_short(d), **v}
+            for d, v in sorted(daily_inv_map.items())
+        ],
+    }
+
+    # C. Waste Analysis (aggregated across active canteens from real WastageRecord rows)
+    total_waste_events = 0
+    total_waste_cost = Decimal("0.00")
+    total_food_wasted = 0
+    total_ing_wasted = Decimal("0.000")
+    combined_waste_items: list[dict[str, Any]] = []
+    daily_waste_map: dict[date, dict[str, float]] = {
+        start_d + timedelta(days=i): {"estimated_loss": 0.0, "waste_events": 0}
+        for i in range(rng["days_count"])
+    }
+    for c in canteens:
+        wa = waste_service.get_waste_analytics(db, canteen_id=c.id, period="daily", start_date=start_d, end_date=end_d)
+        ws = wa.get("summary") or {}
+        total_waste_events += int(ws.get("total_waste_events") or 0)
+        total_waste_cost += Decimal(str(ws.get("estimated_wastage_cost") or "0.00"))
+        total_food_wasted += int(ws.get("total_food_wasted") or 0)
+        total_ing_wasted += Decimal(str(ws.get("ingredient_wasted_quantity") or "0.000"))
+        combined_waste_items.extend(wa.get("most_wasted_items") or [])
+        for pt in wa.get("daily_trend") or []:
+            try:
+                pd = date.fromisoformat(pt["date"])
+                if pd in daily_waste_map:
+                    daily_waste_map[pd]["estimated_loss"] = round(
+                        daily_waste_map[pd]["estimated_loss"] + float(pt.get("estimated_loss") or 0.0), 2
+                    )
+            except Exception:
+                pass
+
+    wr_dates = db.scalars(
+        select(WastageRecord.created_at).where(
+            WastageRecord.created_at >= start_dt,
+            WastageRecord.created_at <= end_dt,
+        )
+    ).all()
+    for wts in wr_dates:
+        wd = _to_ist(wts).date()
+        if wd in daily_waste_map:
+            daily_waste_map[wd]["waste_events"] += 1
+
+    combined_waste_items.sort(key=lambda x: -float(x.get("estimated_loss") or 0.0))
+    waste_analysis = {
+        "has_data": total_waste_events > 0,
+        "total_waste_events": total_waste_events,
+        "prepared_food_wasted_portions": total_food_wasted,
+        "ingredient_wasted_quantity": float(total_ing_wasted.quantize(Decimal("0.001"))),
+        "estimated_waste_cost": _round_money(total_waste_cost),
+        "cost_is_estimated": True,
+        "top_wasted_items": combined_waste_items[:8],
+        "daily_trend": [
+            {"date": d.isoformat(), "label": _format_day_short(d), **v}
+            for d, v in sorted(daily_waste_map.items())
+        ],
+    }
+
+    # D. Anonymized Customer Activity (strictly counts & repeat rates — ZERO PII)
+    vp = _verified_payments_subquery()
+    sale_filters, tx_ts = _verified_sale_filters(vp, start_dt, end_dt)
+    cust_rows = db.execute(
+        select(Order.customer_id, Order.is_guest, tx_ts.label("tx_ts"))
+        .join(vp, vp.c.order_id == Order.id)
+        .where(*sale_filters)
+    ).all()
+
+    cust_order_counts: dict[UUID, int] = {}
+    guest_orders_count = 0
+    daily_cust_sets: dict[date, set[str]] = {
+        start_d + timedelta(days=i): set() for i in range(rng["days_count"])
+    }
+    for cid_u, is_g, rts in cust_rows:
+        ld = _to_ist(rts).date()
+        if cid_u is not None:
+            cust_order_counts[cid_u] = cust_order_counts.get(cid_u, 0) + 1
+            if ld in daily_cust_sets:
+                daily_cust_sets[ld].add(str(cid_u))
+        elif is_g:
+            guest_orders_count += 1
+            if ld in daily_cust_sets:
+                daily_cust_sets[ld].add(f"guest:{rts.isoformat()}")
+
+    active_reg_ids = list(cust_order_counts.keys())
+    returning_from_prior = 0
+    if active_reg_ids:
+        prior_filters, _ = _verified_sale_filters(vp, end_dt=start_dt - timedelta(microseconds=1))
+        returning_from_prior = int(
+            db.scalar(
+                select(func.count(func.distinct(Order.customer_id)))
+                .join(vp, vp.c.order_id == Order.id)
+                .where(*prior_filters, Order.customer_id.in_(active_reg_ids))
+            )
+            or 0
+        )
+    active_registered = len(active_reg_ids)
+    new_customers = max(0, active_registered - returning_from_prior)
+    repeat_in_period = sum(1 for c in cust_order_counts.values() if c >= 2)
+    repeat_rate = round((repeat_in_period / active_registered) * 100.0, 1) if active_registered > 0 else None
+    avg_orders_per_cust = (
+        round(sum(cust_order_counts.values()) / active_registered, 2) if active_registered > 0 else None
+    )
+
+    customer_activity = {
+        "has_data": active_registered > 0 or guest_orders_count > 0,
+        "active_registered_customers": active_registered,
+        "new_customers": new_customers,
+        "returning_customers": returning_from_prior,
+        "repeat_customers_in_period": repeat_in_period,
+        "repeat_rate_percent": repeat_rate,
+        "avg_orders_per_customer": avg_orders_per_cust,
+        "guest_orders_count": guest_orders_count,
+        "daily_active_customers": [
+            {"date": d.isoformat(), "label": _format_day_short(d), "active_customers": len(s)}
+            for d, s in sorted(daily_cust_sets.items())
+        ],
+    }
+
+    payload = {
+        "period": _period_meta(rng),
+        "demand_forecasting": forecast_blocks,
+        "inventory_trends": inventory_trends,
+        "waste_analysis": waste_analysis,
+        "customer_activity": customer_activity,
+    }
+    cache_manager.set_json(NS_OWNER_ANALYTICS, cache_key, payload, ttl_seconds=20, l1_ttl=5.0)
+    return payload
+
+
+# =============================================================================
+# 8. OWNER EXECUTIVE REPORT EXPORTS (PDF & EXCEL .XLSX — READ-ONLY, ZERO PII)
+# =============================================================================
+def export_owner_analytics_pdf(
+    db: Session,
+    *,
+    preset: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> tuple[bytes, str]:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    overview = get_owner_overview(db)
+    sales = get_owner_sales_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    products = get_owner_products_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    payments = get_owner_payments_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    ops = get_owner_operations_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    adv = get_owner_advanced_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+
+    p_start = sales["period"]["start_date"]
+    p_end = sales["period"]["end_date"]
+    filename = f"collegebites-owner-analytics-{p_start}-to-{p_end}.pdf"
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    w, h = A4
+    y = h - 46
+
+    def _next_line(step: int = 14) -> None:
+        nonlocal y
+        y -= step
+        if y < 60:
+            c.showPage()
+            y = h - 50
+            c.setFont("Helvetica", 9.5)
+
+    c.setFont("Helvetica-Bold", 15)
+    c.drawString(40, y, f"{overview['college_name']} — College Owner Analytics Report")
+    _next_line(18)
+    c.setFont("Helvetica", 9.5)
+    c.drawString(40, y, f"Period: {p_start} to {p_end} (IST)  |  Verified Payments Only  |  Zero Customer PII")
+    _next_line(22)
+
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(40, y, "1. Executive Sales & Payment Summary")
+    _next_line(15)
+    c.setFont("Helvetica", 9.5)
+    s_sum = sales["summary"]
+    p_sum = payments["summary"]
+    for line in (
+        f"Verified Revenue: INR {s_sum['total_revenue'] if s_sum['total_revenue'] is not None else 'No data'}   |   Verified Paid Orders: {s_sum['total_verified_orders'] or 0}",
+        f"Average Order Value: INR {s_sum['average_order_value'] if s_sum['average_order_value'] is not None else 'No data'}   |   Payment Success Rate: {p_sum['success_rate_percent'] if p_sum['success_rate_percent'] is not None else 'No data'}%",
+        f"Successful Payments: {p_sum['total_successful_payments_count']}   |   Failed Payments: {p_sum['failed_payments_count']} (Excluded from Revenue)   |   Pending: {p_sum['pending_payments_count']}",
+        f"Active Registered Customers: {adv['customer_activity']['active_registered_customers']}   |   Repeat Rate: {adv['customer_activity']['repeat_rate_percent'] if adv['customer_activity']['repeat_rate_percent'] is not None else 'No data'}%   |   Guest Orders: {adv['customer_activity']['guest_orders_count']}",
+    ):
+        c.drawString(44, y, line)
+        _next_line(14)
+
+    _next_line(8)
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(40, y, "2. Top Selling Food Items")
+    _next_line(15)
+    c.setFont("Helvetica", 9.5)
+    if products["best_selling_items"]:
+        for idx, it in enumerate(products["best_selling_items"][:10], start=1):
+            c.drawString(
+                44,
+                y,
+                f"#{idx} {it['item_name'][:38]} ({it['category_name'][:18]}) — Qty: {it['quantity_sold']} | Revenue: INR {it['revenue']:.2f} ({it['revenue_share_percent']}%)",
+            )
+            _next_line(13)
+    else:
+        c.drawString(44, y, "No item sales recorded in this period.")
+        _next_line(14)
+
+    _next_line(8)
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(40, y, "3. Two-Counter Operational Performance")
+    _next_line(15)
+    c.setFont("Helvetica", 9.5)
+    for cnt in ops["counters"]:
+        c.drawString(
+            44,
+            y,
+            f"{cnt['counter_code']} ({cnt['counter_name']}): {cnt['orders_count']} orders | Revenue INR {cnt['revenue']:.2f} | Share {cnt['share_percent'] if cnt['share_percent'] is not None else 0}% | Avg Prep: {cnt['avg_prep_minutes'] if cnt['avg_prep_minutes'] is not None else 'N/A'} min",
+        )
+        _next_line(13)
+
+    _next_line(8)
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(40, y, "4. Inventory & Food Waste Summary")
+    _next_line(15)
+    c.setFont("Helvetica", 9.5)
+    inv_t = adv["inventory_trends"]
+    w_a = adv["waste_analysis"]
+    c.drawString(
+        44,
+        y,
+        f"Tracked Ingredients: {inv_t['total_tracked_ingredients']} | Stock Valuation: INR {inv_t['total_stock_valuation']:.2f} | Low Stock: {inv_t['low_stock_count']} | Expiring Batches: {inv_t['expiring_soon_batches']}",
+    )
+    _next_line(14)
+    c.drawString(
+        44,
+        y,
+        f"Waste Events: {w_a['total_waste_events']} | Prepared Wasted: {w_a['prepared_food_wasted_portions']} portions | Ingredient Wasted: {w_a['ingredient_wasted_quantity']} | Est. Cost: INR {w_a['estimated_waste_cost']:.2f}",
+    )
+
+    c.showPage()
+    c.save()
+    return buf.getvalue(), filename
+
+
+def export_owner_analytics_excel(
+    db: Session,
+    *,
+    preset: Optional[str] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> tuple[bytes, str]:
+    from openpyxl import Workbook
+
+    overview = get_owner_overview(db)
+    sales = get_owner_sales_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    products = get_owner_products_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    orders_data = get_owner_orders_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    payments = get_owner_payments_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    ops = get_owner_operations_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+    adv = get_owner_advanced_analytics(db, preset=preset, start_date=start_date, end_date=end_date)
+
+    p_start = sales["period"]["start_date"]
+    p_end = sales["period"]["end_date"]
+    filename = f"collegebites-owner-analytics-{p_start}-to-{p_end}.xlsx"
+
+    wb = Workbook()
+    ws_sum = wb.active
+    ws_sum.title = "Executive Summary"
+    ws_sum.append(["CollegeBites — College Owner Executive Analytics Report"])
+    ws_sum.append(["College", overview["college_name"]])
+    ws_sum.append(["Period (IST)", f"{p_start} to {p_end}"])
+    ws_sum.append(["Policy", "Verified paid non-cancelled orders only. Zero customer PII."])
+    ws_sum.append([])
+    ws_sum.append(["Metric", "Value"])
+    ws_sum.append(["Verified Revenue (INR)", sales["summary"]["total_revenue"] or 0])
+    ws_sum.append(["Verified Paid Orders", sales["summary"]["total_verified_orders"] or 0])
+    ws_sum.append(["Completed Orders", orders_data["summary"]["completed_orders"]])
+    ws_sum.append(["Cancelled Orders", orders_data["summary"]["cancelled_orders"]])
+    ws_sum.append(["Failed Orders", orders_data["summary"]["failed_orders"]])
+    ws_sum.append(["Average Order Value (INR)", sales["summary"]["average_order_value"] or 0])
+    ws_sum.append(["Order Completion Rate (%)", orders_data["summary"]["completion_rate_percent"] or 0])
+    ws_sum.append(["Payment Success Rate (%)", payments["summary"]["success_rate_percent"] or 0])
+    ws_sum.append(["Failed Payments Count", payments["summary"]["failed_payments_count"]])
+    ws_sum.append(["Active Registered Customers", adv["customer_activity"]["active_registered_customers"]])
+    ws_sum.append(["Repeat Customer Rate (%)", adv["customer_activity"]["repeat_rate_percent"] or 0])
+    ws_sum.append(["Guest Orders", adv["customer_activity"]["guest_orders_count"]])
+
+    ws_daily = wb.create_sheet("Daily Sales")
+    ws_daily.append(["Date", "Weekday", "Verified Revenue (INR)", "Paid Orders", "Average Order Value (INR)"])
+    for d in sales["daily_revenue"]:
+        ws_daily.append([d["date"], d["weekday"], d["revenue"], d["orders_count"], d["average_order_value"] or 0])
+
+    ws_items = wb.create_sheet("Item Sales")
+    ws_items.append(["Item Name", "Category", "Quantity Sold", "Orders", "Revenue (INR)", "Revenue Share (%)"])
+    for it in products["item_breakdown"]:
+        ws_items.append([it["item_name"], it["category_name"], it["quantity_sold"], it["order_count"], it["revenue"], it["revenue_share_percent"]])
+
+    ws_pay = wb.create_sheet("Payments")
+    ws_pay.append(["Payment Method", "Verified Count", "Verified Amount (INR)"])
+    for m in payments["method_breakdown"]:
+        ws_pay.append([m["method"], m["count"], m["amount"]])
+
+    ws_ops = wb.create_sheet("Counters & Ops")
+    ws_ops.append(["Counter Code", "Counter Name", "Orders", "Completed", "Revenue (INR)", "Share (%)", "Avg Prep (min)"])
+    for cnt in ops["counters"]:
+        ws_ops.append([cnt["counter_code"], cnt["counter_name"], cnt["orders_count"], cnt["completed_orders"], cnt["revenue"], cnt["share_percent"] or 0, cnt["avg_prep_minutes"] or ""])
+
+    ws_inv = wb.create_sheet("Inventory & Waste")
+    ws_inv.append(["Metric", "Value"])
+    ws_inv.append(["Tracked Ingredients", adv["inventory_trends"]["total_tracked_ingredients"]])
+    ws_inv.append(["Stock Valuation (INR)", adv["inventory_trends"]["total_stock_valuation"]])
+    ws_inv.append(["Low Stock Count", adv["inventory_trends"]["low_stock_count"]])
+    ws_inv.append(["Expiring Batches (<=7d)", adv["inventory_trends"]["expiring_soon_batches"]])
+    ws_inv.append(["Expired Batches", adv["inventory_trends"]["expired_batches"]])
+    ws_inv.append(["Waste Events", adv["waste_analysis"]["total_waste_events"]])
+    ws_inv.append(["Estimated Waste Cost (INR)", adv["waste_analysis"]["estimated_waste_cost"]])
+
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue(), filename

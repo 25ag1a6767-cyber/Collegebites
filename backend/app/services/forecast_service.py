@@ -355,6 +355,7 @@ def _load_historical_sales_panel(
         .where(
             Order.canteen_id == canteen_id,
             Order.payment_status == "CONFIRMED",
+            Order.status.notin_(("CANCELLED", "REJECTED", "PAYMENT_FAILED")),
             Order.created_at >= s_dt,
             Order.created_at <= e_dt,
             OrderItem.food_item_id.is_not(None),
@@ -720,6 +721,7 @@ def _count_recent_sales_days(db: Session, canteen_id: UUID, *, window_days: int 
         select(Order.created_at).where(
             Order.canteen_id == canteen_id,
             Order.payment_status == "CONFIRMED",
+            Order.status.notin_(("CANCELLED", "REJECTED", "PAYMENT_FAILED")),
             Order.created_at >= s_dt,
             Order.created_at <= e_dt,
         )
@@ -763,8 +765,11 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
             "next_day_forecasts": [],
             "seven_day_forecasts": [],
             "category_forecasts": [],
+            "session_forecasts": [],
             "peak_ordering_periods": [],
+            "forecasted_peak_hours": [],
             "low_demand_items": [],
+            "ingredient_requirements": [],
             "potential_shortages": [],
         }
 
@@ -794,8 +799,19 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
         else {}
     )
 
+    def _confidence_for_interval(pred_val: float, low_val: float, high_val: float, hist_days: int) -> str:
+        spread = max(0.0, high_val - low_val)
+        rel = spread / max(1.0, pred_val)
+        if hist_days >= 21 and rel <= 0.45:
+            return "high"
+        if hist_days >= 10 and rel <= 0.90:
+            return "medium"
+        return "low"
+
+    model_hist_days = int(active_model.historical_days_used or 0)
     tomorrow = today + timedelta(days=1)
     next_day = []
+    next_day_by_item: dict[UUID, float] = {}
     agg_7d: dict[UUID, dict[str, Any]] = {}
     cat_agg: dict[str, float] = {}
     for r in fc_rows:
@@ -805,8 +821,11 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
         pred_f = float(r.predicted_quantity)
         low_f = float(r.lower_bound)
         high_f = float(r.upper_bound)
+        prep_qty = max(0, int(math.ceil(pred_f + 0.35 * max(0.0, high_f - pred_f))))
+        conf_lvl = _confidence_for_interval(pred_f, low_f, high_f, model_hist_days)
 
         if r.forecast_date == tomorrow:
+            next_day_by_item[r.food_item_id] = pred_f
             next_day.append(
                 {
                     "food_item_id": str(r.food_item_id),
@@ -814,8 +833,10 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
                     "category_name": cname,
                     "forecast_date": r.forecast_date.isoformat(),
                     "predicted_quantity": round(pred_f, 1),
+                    "recommended_prep_quantity": prep_qty,
                     "lower_bound": round(low_f, 1),
                     "upper_bound": round(high_f, 1),
+                    "confidence_level": conf_lvl,
                     "data_classification": "ai_predicted",
                 }
             )
@@ -826,20 +847,31 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
                 "food_item_name": fname,
                 "category_name": cname,
                 "total_predicted_quantity": 0.0,
+                "total_recommended_prep_quantity": 0,
                 "total_lower_bound": 0.0,
                 "total_upper_bound": 0.0,
+                "confidence_level": conf_lvl,
                 "daily": [],
             },
         )
         entry["total_predicted_quantity"] = round(entry["total_predicted_quantity"] + pred_f, 1)
+        entry["total_recommended_prep_quantity"] += prep_qty
         entry["total_lower_bound"] = round(entry["total_lower_bound"] + low_f, 1)
         entry["total_upper_bound"] = round(entry["total_upper_bound"] + high_f, 1)
+        entry["confidence_level"] = _confidence_for_interval(
+            entry["total_predicted_quantity"],
+            entry["total_lower_bound"],
+            entry["total_upper_bound"],
+            model_hist_days,
+        )
         entry["daily"].append(
             {
                 "date": r.forecast_date.isoformat(),
                 "predicted_quantity": round(pred_f, 1),
+                "recommended_prep_quantity": prep_qty,
                 "lower_bound": round(low_f, 1),
                 "upper_bound": round(high_f, 1),
+                "confidence_level": conf_lvl,
             }
         )
         cat_agg[cname] = round(cat_agg.get(cname, 0.0) + pred_f, 1)
@@ -855,19 +887,66 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
         select(Order.created_at).where(
             Order.canteen_id == canteen_id,
             Order.payment_status == "CONFIRMED",
+            Order.status.notin_(("CANCELLED", "REJECTED", "PAYMENT_FAILED")),
             Order.created_at >= since_30,
         )
     ).all()
     hr_counts: dict[int, int] = {}
+    session_counts = {"breakfast": 0, "lunch": 0, "evening": 0}
     for ts in ord_ts:
         dt_u = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
         hr = dt_u.astimezone(tz).hour
         hr_counts[hr] = hr_counts.get(hr, 0) + 1
+        if 6 <= hr <= 10:
+            session_counts["breakfast"] += 1
+        elif 11 <= hr <= 15:
+            session_counts["lunch"] += 1
+        elif 16 <= hr <= 22:
+            session_counts["evening"] += 1
     peak_periods = [
         {"hour": f"{h:02d}:00", "historical_orders_30d": c}
         for h, c in sorted(hr_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
     ]
 
+    total_next_day_units = sum(item["predicted_quantity"] for item in next_day)
+    total_7d_units = sum(item["total_predicted_quantity"] for item in seven_day_list)
+    total_session_hist = sum(session_counts.values())
+    session_windows = [
+        ("breakfast", "Breakfast (06:00–10:59)"),
+        ("lunch", "Lunch (11:00–15:59)"),
+        ("evening", "Evening Snacks (16:00–22:59)"),
+    ]
+    if total_session_hist > 0:
+        session_forecasts = [
+            {
+                "session": key,
+                "label": label,
+                "historical_share_percent": round((session_counts[key] / total_session_hist) * 100.0, 1),
+                "next_day_predicted_units": round(total_next_day_units * (session_counts[key] / total_session_hist), 1),
+                "seven_day_predicted_units": round(total_7d_units * (session_counts[key] / total_session_hist), 1),
+                "data_classification": "ai_predicted",
+            }
+            for key, label in session_windows
+        ]
+    else:
+        session_forecasts = []
+
+    total_hr_hist = sum(hr_counts.values())
+    if total_hr_hist > 0 and total_next_day_units > 0:
+        forecasted_peak_hours = [
+            {
+                "hour": f"{h:02d}:00",
+                "historical_orders_30d": c,
+                "historical_share_percent": round((c / total_hr_hist) * 100.0, 1),
+                "predicted_next_day_units": round(total_next_day_units * (c / total_hr_hist), 1),
+                "data_classification": "ai_predicted",
+            }
+            for h, c in sorted(hr_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        ]
+    else:
+        forecasted_peak_hours = []
+
+    ingredient_requirements: list[dict[str, Any]] = []
     potential_shortages: list[dict[str, Any]] = []
     if agg_7d:
         recipes = list(
@@ -877,36 +956,59 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
         )
         if recipes:
             rec_by_id = {r.id: r for r in recipes}
-            ing_needed: dict[UUID, Decimal] = {}
+            ing_needed_7d: dict[UUID, Decimal] = {}
+            ing_needed_1d: dict[UUID, Decimal] = {}
             for req in db.scalars(select(RecipeIngredient).where(RecipeIngredient.recipe_id.in_(list(rec_by_id.keys())))).all():
                 rec = rec_by_id[req.recipe_id]
-                f_tot = Decimal(str(agg_7d[rec.food_item_id]["total_predicted_quantity"]))
-                needed = ((req.quantity_required * f_tot) / Decimal(max(1, rec.yield_portions))).quantize(Decimal("0.001"))
-                ing_needed[req.ingredient_id] = ing_needed.get(req.ingredient_id, Decimal("0.000")) + needed
-            if ing_needed:
+                denom = Decimal(max(1, rec.yield_portions))
+                f_tot_7d = Decimal(str(agg_7d[rec.food_item_id]["total_predicted_quantity"]))
+                needed_7d = ((req.quantity_required * f_tot_7d) / denom).quantize(Decimal("0.001"))
+                ing_needed_7d[req.ingredient_id] = ing_needed_7d.get(req.ingredient_id, Decimal("0.000")) + needed_7d
+                f_tot_1d = Decimal(str(next_day_by_item.get(rec.food_item_id, 0.0)))
+                needed_1d = ((req.quantity_required * f_tot_1d) / denom).quantize(Decimal("0.001"))
+                ing_needed_1d[req.ingredient_id] = ing_needed_1d.get(req.ingredient_id, Decimal("0.000")) + needed_1d
+            if ing_needed_7d:
                 invs = db.execute(
                     select(InventoryItem, Ingredient)
                     .join(Ingredient, Ingredient.id == InventoryItem.ingredient_id)
                     .where(
                         InventoryItem.canteen_id == canteen_id,
-                        InventoryItem.ingredient_id.in_(list(ing_needed.keys())),
+                        InventoryItem.ingredient_id.in_(list(ing_needed_7d.keys())),
                     )
                 ).all()
                 for inv, ing in invs:
-                    req_q = ing_needed.get(inv.ingredient_id, Decimal("0.000"))
+                    req_q = ing_needed_7d.get(inv.ingredient_id, Decimal("0.000"))
+                    req_1d = ing_needed_1d.get(inv.ingredient_id, Decimal("0.000"))
                     usable = get_unexpired_stock_quantity(db, inv, exclude_reserved=True)
-                    if usable < req_q:
+                    surplus_or_deficit = (usable - req_q).quantize(Decimal("0.001"))
+                    is_short = usable < req_q
+                    ingredient_requirements.append(
+                        {
+                            "inventory_item_id": str(inv.id),
+                            "ingredient_name": ing.name,
+                            "unit": inv.unit,
+                            "usable_stock": str(usable),
+                            "next_day_requirement": str(req_1d),
+                            "forecasted_7d_requirement": str(req_q),
+                            "surplus_or_deficit": str(surplus_or_deficit),
+                            "status": "shortage" if is_short else "sufficient",
+                            "data_classification": "ai_predicted",
+                        }
+                    )
+                    if is_short:
                         potential_shortages.append(
                             {
                                 "inventory_item_id": str(inv.id),
                                 "ingredient_name": ing.name,
                                 "unit": inv.unit,
                                 "usable_stock": str(usable),
+                                "next_day_requirement": str(req_1d),
                                 "forecasted_7d_requirement": str(req_q),
                                 "projected_deficit": str((req_q - usable).quantize(Decimal("0.001"))),
                                 "data_classification": "ai_predicted",
                             }
                         )
+                ingredient_requirements.sort(key=lambda x: (0 if x["status"] == "shortage" else 1, -float(x["forecasted_7d_requirement"])))
                 potential_shortages.sort(key=lambda x: -float(x["projected_deficit"]))
 
     return {
@@ -932,8 +1034,11 @@ def get_canteen_forecast_summary(db: Session, canteen_id: UUID, *, horizon_days:
         "next_day_forecasts": next_day,
         "seven_day_forecasts": seven_day_list,
         "category_forecasts": cat_list,
+        "session_forecasts": session_forecasts,
         "peak_ordering_periods": peak_periods,
+        "forecasted_peak_hours": forecasted_peak_hours,
         "low_demand_items": low_demand,
+        "ingredient_requirements": ingredient_requirements,
         "potential_shortages": potential_shortages,
     }
 
@@ -985,6 +1090,7 @@ def evaluate_past_forecasts(db: Session, canteen_id: UUID, *, lookback_days: int
             .where(
                 Order.canteen_id == canteen_id,
                 Order.payment_status == "CONFIRMED",
+                Order.status.notin_(("CANCELLED", "REJECTED", "PAYMENT_FAILED")),
                 Order.created_at >= s_dt,
                 Order.created_at <= e_dt,
                 OrderItem.food_item_id.is_not(None),

@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { AlertTriangle, TrendingDown, TrendingUp } from "lucide-react";
+import { AlertTriangle, Download, FileSpreadsheet, TrendingDown, TrendingUp } from "lucide-react";
 import {
   Area,
   AreaChart,
@@ -117,6 +117,30 @@ const SkeletonBlock: React.FC<{ className?: string }> = ({ className }) => (
 
 export const OwnerDashboardPage: React.FC = () => {
   const [topItemsMetric, setTopItemsMetric] = useState<"quantity" | "revenue">("quantity");
+  const [exporting, setExporting] = useState<"pdf" | "excel" | null>(null);
+
+  const handleExport = async (kind: "pdf" | "excel") => {
+    setExporting(kind);
+    try {
+      const res = await ownerApi.get(`/analytics/export/${kind}`, { responseType: "blob" });
+      const blob = new Blob([res.data], {
+        type:
+          kind === "pdf"
+            ? "application/pdf"
+            : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `collegebites-owner-analytics.${kind === "pdf" ? "pdf" : "xlsx"}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExporting(null);
+    }
+  };
 
   const { data, isLoading, isFetching, error, refetch } = useQuery<OwnerOverviewResponse>({
     queryKey: ["owner-analytics-overview"],
@@ -201,9 +225,35 @@ export const OwnerDashboardPage: React.FC = () => {
                 Verified payments only. Cancelled and failed orders are excluded.
               </p>
             </div>
-            <p className="text-sm tabular-nums text-neutral-500">
-              Updated {formatIstTimeLabel(data.generated_at)} IST
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm tabular-nums text-neutral-500 mr-1">
+                Updated {formatIstTimeLabel(data.generated_at)} IST
+              </p>
+              <button
+                type="button"
+                disabled={exporting !== null}
+                onClick={() => void handleExport("pdf")}
+                className={cn(
+                  "inline-flex h-8 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-100 disabled:opacity-50",
+                  FOCUS
+                )}
+              >
+                <Download size={14} strokeWidth={1.5} />
+                {exporting === "pdf" ? "Exporting..." : "PDF"}
+              </button>
+              <button
+                type="button"
+                disabled={exporting !== null}
+                onClick={() => void handleExport("excel")}
+                className={cn(
+                  "inline-flex h-8 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 text-xs font-medium text-neutral-700 transition-colors hover:bg-neutral-100 disabled:opacity-50",
+                  FOCUS
+                )}
+              >
+                <FileSpreadsheet size={14} strokeWidth={1.5} />
+                {exporting === "excel" ? "Exporting..." : "Excel"}
+              </button>
+            </div>
           </header>
 
           {/* Sales: today is the one number that matters, the rest are compact */}
@@ -440,6 +490,52 @@ export const OwnerDashboardPage: React.FC = () => {
                         : "Not in revenue"
                     }
                     hasData={data.business_overview.failed_payments.has_data}
+                  />
+                  <MetricRow
+                    label="Payment success rate"
+                    value={formatPercent(data.business_overview.payment_success_rate?.rate_percent ?? null)}
+                    sublabel={
+                      data.business_overview.payment_success_rate?.has_data
+                        ? `${formatCount(data.business_overview.payment_success_rate.confirmed_count)} verified vs ${formatCount(
+                            data.business_overview.payment_success_rate.failed_count
+                          )} failed`
+                        : "Verified vs failed attempts"
+                    }
+                    hasData={Boolean(data.business_overview.payment_success_rate?.has_data)}
+                  />
+                  <MetricRow
+                    label="Order completion rate"
+                    value={formatPercent(data.business_overview.order_completion_rate?.rate_percent ?? null)}
+                    sublabel={
+                      data.business_overview.order_completion_rate?.has_data
+                        ? `${formatCount(data.business_overview.order_completion_rate.completed_count)} of ${formatCount(
+                            data.business_overview.order_completion_rate.paid_orders_count
+                          )} paid orders collected`
+                        : "Handed-over share"
+                    }
+                    hasData={Boolean(data.business_overview.order_completion_rate?.has_data)}
+                  />
+                  <MetricRow
+                    label="Peak ordering hour"
+                    value={data.business_overview.peak_ordering_hour?.label || NO_DATA_LABEL}
+                    sublabel={
+                      data.business_overview.peak_ordering_hour?.has_data
+                        ? `${formatCount(data.business_overview.peak_ordering_hour.orders_count)} orders (${data.business_overview.peak_ordering_hour.period_label})`
+                        : "Highest order volume hour"
+                    }
+                    hasData={Boolean(data.business_overview.peak_ordering_hour?.has_data)}
+                  />
+                  <MetricRow
+                    label="Active customers"
+                    value={formatCount(data.business_overview.active_customers?.last_30d_count ?? 0)}
+                    sublabel={
+                      data.business_overview.active_customers?.has_data
+                        ? `${formatCount(data.business_overview.active_customers.today_count)} today • ${formatPercent(
+                            data.business_overview.active_customers.repeat_rate_percent
+                          )} repeat (30d)`
+                        : "Anonymized customer count"
+                    }
+                    hasData={Boolean(data.business_overview.active_customers?.has_data)}
                   />
                 </dl>
               </Panel>

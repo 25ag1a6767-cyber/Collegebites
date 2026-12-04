@@ -163,18 +163,19 @@ def test_duplicate_handover_fraud_alert_and_rate_limit_enforcement(client: TestC
     client.post(f"/api/v1/kitchen/orders/{paid['id']}/start-preparing", headers=kitchen["headers"])
     client.post(f"/api/v1/kitchen/orders/{paid['id']}/mark-ready", headers=kitchen["headers"])
 
+    manager = login_as(client, "manager@collegebites.edu", "Staff@12345")
     ho1 = client.post(
         "/api/v1/pickup/handover",
-        headers=pickup["headers"],
-        json={"order_id": paid["id"], "verification_method": "manual_token"},
+        headers=manager["headers"],
+        json={"order_id": paid["id"], "counter_id": paid.get("counter_id"), "verification_method": "manual_token"},
     )
     assert ho1.status_code == 200
 
     # Second handover attempt -> 409 + logs ALREADY_COLLECTED SecurityAlert
     ho2 = client.post(
         "/api/v1/pickup/handover",
-        headers=pickup["headers"],
-        json={"order_id": paid["id"], "verification_method": "manual_token"},
+        headers=manager["headers"],
+        json={"order_id": paid["id"], "counter_id": paid.get("counter_id"), "verification_method": "manual_token"},
     )
     assert ho2.status_code == 409
 
@@ -182,7 +183,6 @@ def test_duplicate_handover_fraud_alert_and_rate_limit_enforcement(client: TestC
     assert len(alerts) >= 1
 
     # Canteen Manager can inspect canteen-scoped security alerts; Student receives 403
-    manager = login_as(client, "manager@collegebites.edu", "Staff@12345")
     assert client.get("/api/v1/security/dashboard", headers=manager["headers"]).status_code == 200
     assert client.get("/api/v1/security/dashboard", headers=student["headers"]).status_code == 403
     assert client.get("/api/v1/security/audit-logs", headers=manager["headers"]).status_code == 403

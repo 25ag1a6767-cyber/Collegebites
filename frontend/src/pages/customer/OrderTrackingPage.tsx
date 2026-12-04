@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { QRCodeSVG } from "qrcode.react";
 import {
@@ -177,17 +177,25 @@ const OrderCountdownBar: React.FC<{
 
 export const OrderTrackingPage: React.FC = () => {
   const { orderNumber } = useParams<{ orderNumber: string }>();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { pushToast } = useToast();
-  const { user, accessToken, guestOrderTokens, setSelectedCanteen } = useAppStore();
+  const { user, accessToken, guestOrderTokens, saveGuestOrderToken, setSelectedCanteen } = useAppStore();
   const isOnline = useOfflineStore((s) => s.isOnline);
   const offlineCachedOrder = useMemo(
     () => (orderNumber && user?.id ? readOfflineCache<Order>(`order:${user.id}:${orderNumber}`) : null),
     [orderNumber, user?.id, isOnline]
   );
 
-  const guestToken = orderNumber ? guestOrderTokens[orderNumber] : undefined;
+  const urlGuestToken = searchParams.get("guest_token") || undefined;
+  useEffect(() => {
+    if (orderNumber && urlGuestToken && guestOrderTokens[orderNumber] !== urlGuestToken) {
+      saveGuestOrderToken(orderNumber, urlGuestToken);
+    }
+  }, [orderNumber, urlGuestToken, guestOrderTokens, saveGuestOrderToken]);
+
+  const guestToken = (orderNumber ? guestOrderTokens[orderNumber] : undefined) || urlGuestToken;
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notifPerm, setNotifPerm] = useState<string>(() =>
@@ -220,15 +228,22 @@ export const OrderTrackingPage: React.FC = () => {
     refetchIntervalInBackground: false,
   });
 
-  // Re-sync authoritative server time & order state on online reconnect or tab return (never extends deadline)
+  // Re-sync authoritative server time, order state & pending Razorpay capture on online reconnect or tab return
   useEffect(() => {
     if (!canQueryOrder) return;
-    const handleResync = () => {
+    const handleResync = async () => {
       if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (order?.id && order.payment_status !== "CONFIRMED" && order.status === "PAYMENT_PENDING") {
+        try {
+          await api.post(`/payments/razorpay/sync/${order.id}`, {}, { headers: guestHeaders });
+        } catch {
+          // non-fatal; regular refetch runs immediately below
+        }
+      }
       void refetch();
     };
     const handleVisibility = () => {
-      if (document.visibilityState === "visible") handleResync();
+      if (document.visibilityState === "visible") void handleResync();
     };
     window.addEventListener("online", handleResync);
     document.addEventListener("visibilitychange", handleVisibility);
@@ -236,7 +251,7 @@ export const OrderTrackingPage: React.FC = () => {
       window.removeEventListener("online", handleResync);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [canQueryOrder, refetch]);
+  }, [canQueryOrder, refetch, order?.id, order?.payment_status, order?.status, guestHeaders]);
 
   const isTerminalOrder = Boolean(
     order?.status && ["COMPLETED", "CANCELLED", "REJECTED", "PAYMENT_FAILED"].includes(order.status)
@@ -462,44 +477,27 @@ export const OrderTrackingPage: React.FC = () => {
   const handleReorderOrder = async () => {
     setBusy(true);
     try {
-      let added = 0;
-      for (const it of order.items) {
-        if (!it.food_item_id) continue;
-        const addons: { addon_id: string; quantity: number }[] = [];
-        let spiceLevel: string | null = null;
-        let sugarLevel: string | null = null;
-        const removedIngredients: string[] = [];
-        for (const c of it.customizations || []) {
-          if (c.customization_type === "addon" && c.addon_id) addons.push({ addon_id: c.addon_id, quantity: c.quantity || 1 });
-          else if (c.customization_type === "spice") spiceLevel = c.option_value;
-          else if (c.customization_type === "sugar") sugarLevel = c.option_value;
-          else if (c.customization_type === "remove_ingredient") removedIngredients.push(c.option_value);
-        }
-        try {
-          await api.post("/carts/items", {
-            canteen_id: order.canteen_id,
-            food_item_id: it.food_item_id,
-            variant_id: it.variant_id || null,
-            quantity: it.quantity,
-            spice_level: spiceLevel,
-            sugar_level: sugarLevel,
-            removed_ingredients: removedIngredients,
-            addons,
-            special_instructions: it.special_instructions || null,
-          });
-          added += 1;
-        } catch {
-          // continue adding remaining items
-        }
-      }
+      const res = await api.post<{
+        added_count: number;
+        skipped_items?: { item_name: string; reason: string }[];
+      }>(`/orders/${order.id}/reorder`, {}, { headers: guestHeaders });
+      const added = Number(res.data?.added_count || 0);
+      const skipped = res.data?.skipped_items || [];
       if (added === 0) {
         pushToast("These dishes are currently unavailable to reorder", "error");
         return;
       }
       setSelectedCanteen(order.canteen_id);
       qc.invalidateQueries({ queryKey: ["cart", order.canteen_id] });
-      pushToast(`Added ${added} item(s) to cart!`, "success");
+      pushToast(
+        skipped.length > 0
+          ? `Added ${added} item(s) to cart (${skipped.length} unavailable item skipped).`
+          : `Added ${added} item(s) to cart at current menu prices!`,
+        "success"
+      );
       navigate("/checkout");
+    } catch (err) {
+      pushToast(getApiError(err, "Could not reorder these items right now"), "error");
     } finally {
       setBusy(false);
     }
@@ -676,11 +674,9 @@ export const OrderTrackingPage: React.FC = () => {
                 <Button size="sm" variant="primary" disabled={busy || !isOnline} onClick={() => void handleRetryOnlinePayment()}>
                   <RefreshCw className="h-3.5 w-3.5" /> Pay via Razorpay
                 </Button>
-                {order.status === "PAYMENT_PENDING" && (
-                  <Button size="sm" variant="outline" disabled={busy || !isOnline} onClick={() => void handleSyncRazorpayStatus()}>
-                    Check Payment Status
-                  </Button>
-                )}
+                <Button size="sm" variant="outline" disabled={busy || !isOnline} onClick={() => void handleSyncRazorpayStatus()}>
+                  Check Payment Status
+                </Button>
               </>
             )}
             {order.payment_status === "CONFIRMED" && (
@@ -699,15 +695,15 @@ export const OrderTrackingPage: React.FC = () => {
                     const url = URL.createObjectURL(res.data);
                     const a = document.createElement("a");
                     a.href = url;
-                    a.download = `Invoice-${order.order_number}.pdf`;
+                    a.download = `Receipt-${order.order_number}.pdf`;
                     a.click();
                     URL.revokeObjectURL(url);
                   } catch (err) {
-                    pushToast(getApiError(err, "Failed to download tax invoice PDF"), "error");
+                    pushToast(getApiError(err, "Failed to download order receipt PDF"), "error");
                   }
                 }}
               >
-                <PackageCheck className="h-3.5 w-3.5" /> Tax Invoice PDF
+                <PackageCheck className="h-3.5 w-3.5" /> Order Receipt / Invoice PDF
               </Button>
             )}
             {order.items.length > 0 && (

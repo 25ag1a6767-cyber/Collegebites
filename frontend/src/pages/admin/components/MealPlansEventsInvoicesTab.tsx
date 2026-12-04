@@ -513,7 +513,7 @@ export const MealPlansEventsInvoicesTab: React.FC<MealPlansEventsInvoicesTabProp
 
       {subTab === "invoices" && (
         <Card className="p-5 space-y-3">
-          <h3 className="font-bold text-slate-900">Verified Tax Invoices Ledger ({invoices.length})</h3>
+          <h3 className="font-bold text-slate-900">Verified Order Invoices Ledger ({invoices.length})</h3>
           <div className="overflow-x-auto max-h-96">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 text-left text-slate-500">
@@ -532,7 +532,7 @@ export const MealPlansEventsInvoicesTab: React.FC<MealPlansEventsInvoicesTabProp
                 {invoices.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="p-4 text-center text-slate-500">
-                      No tax invoices issued yet. Invoices are generated automatically upon verified payment.
+                      No verified order invoices issued yet. Invoices are generated automatically upon verified payment.
                     </td>
                   </tr>
                 ) : (

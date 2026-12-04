@@ -53,7 +53,12 @@ def owner_login(payload: LoginRequest, request: Request, db: Session = Depends(g
 @router.post("/auth/refresh", response_model=TokenResponse)
 @limiter.limit("30/minute")
 def owner_refresh(payload: RefreshTokenRequest, request: Request, db: Session = Depends(get_db)):
-    return auth_service.refresh_user_session(db, payload.refresh_token, ip_address=client_ip_from_request(request))
+    return auth_service.refresh_user_session(
+        db,
+        payload.refresh_token,
+        ip_address=client_ip_from_request(request),
+        require_owner_only=True,
+    )
 
 
 @router.post("/auth/logout", response_model=MessageResponse)
@@ -161,4 +166,61 @@ def get_owner_operations(
     set_private_no_store(response)
     return owner_analytics_service.get_owner_operations_analytics(
         db, preset=preset, start_date=start_date, end_date=end_date
+    )
+
+
+@router.get("/analytics/advanced")
+def get_owner_advanced(
+    response: Response,
+    preset: Optional[str] = Query(default=None),
+    start_date: Optional[date] = Query(default=None),
+    end_date: Optional[date] = Query(default=None),
+    _principal: AuthenticatedPrincipal = Depends(require_college_owner),
+    db: Session = Depends(get_db),
+):
+    set_private_no_store(response)
+    return owner_analytics_service.get_owner_advanced_analytics(
+        db, preset=preset, start_date=start_date, end_date=end_date
+    )
+
+
+@router.get("/analytics/export/pdf")
+def export_owner_pdf(
+    preset: Optional[str] = Query(default=None),
+    start_date: Optional[date] = Query(default=None),
+    end_date: Optional[date] = Query(default=None),
+    _principal: AuthenticatedPrincipal = Depends(require_college_owner),
+    db: Session = Depends(get_db),
+):
+    pdf_bytes, filename = owner_analytics_service.export_owner_analytics_pdf(
+        db, preset=preset, start_date=start_date, end_date=end_date
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.get("/analytics/export/excel")
+def export_owner_excel(
+    preset: Optional[str] = Query(default=None),
+    start_date: Optional[date] = Query(default=None),
+    end_date: Optional[date] = Query(default=None),
+    _principal: AuthenticatedPrincipal = Depends(require_college_owner),
+    db: Session = Depends(get_db),
+):
+    xlsx_bytes, filename = owner_analytics_service.export_owner_analytics_excel(
+        db, preset=preset, start_date=start_date, end_date=end_date
+    )
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
     )

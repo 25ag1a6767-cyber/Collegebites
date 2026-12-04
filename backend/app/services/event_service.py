@@ -465,6 +465,9 @@ def _dispatch_bulk_order_to_canteen_pipeline(
     token, qr = generate_token_and_qr_for_confirmed_order(db, order)
     receipt = create_receipt_for_order(db, order, token, qr, pay)
     ensure_customer_receipt_print_job(db, order, receipt, actor_user_id=actor_user_id)
+    from app.services.inventory_service import deduct_inventory_for_order
+
+    deduct_inventory_for_order(db, order, actor_user_id=actor_user_id)
 
     bo.linked_order_id = order.id
     bo.group_pickup_token = token.token_code

@@ -90,6 +90,7 @@ def _finalize_confirmed_payment(
     payment_reference: str,
     actor_user_id: Optional[UUID],
     raw_summary: Optional[dict[str, Any]] = None,
+    allow_recover_payment_failed: bool = False,
 ) -> OrderOut:
     """
     Shared atomic finalization when payment is verified by Razorpay HMAC signature,
@@ -97,7 +98,9 @@ def _finalize_confirmed_payment(
     Idempotent across retries and duplicate webhook deliveries.
     """
     now = datetime.now(timezone.utc)
-    if order.status in ("CANCELLED", "REJECTED", "PAYMENT_FAILED"):
+    if order.status in ("CANCELLED", "REJECTED") or (
+        order.status == "PAYMENT_FAILED" and not allow_recover_payment_failed
+    ):
         db.add(
             PaymentTransaction(
                 payment_id=payment.id,
@@ -172,6 +175,10 @@ def _finalize_confirmed_payment(
         receipt = create_receipt_for_order(db, order, token, qr, payment)
         ensure_customer_receipt_print_job(db, order, receipt, payment=payment, actor_user_id=actor_user_id)
         ensure_kitchen_receipt_print_job(db, order, receipt, payment=payment, actor_user_id=actor_user_id)
+        if not order.inventory_deducted:
+            from app.services.inventory_service import deduct_inventory_for_order
+
+            deduct_inventory_for_order(db, order, actor_user_id=actor_user_id)
         try:
             from app.services.invoice_service import ensure_invoice_for_order
 
@@ -212,7 +219,9 @@ def _finalize_confirmed_payment(
     order.payment_method = payment.method or order.payment_method
     if order.prep_deadline_at is None:
         order.prep_deadline_at = now + timedelta(minutes=30)
-    order.estimated_pickup_at = order.prep_deadline_at
+    est_mins = max(1, int(order.estimated_prep_minutes or 12))
+    dynamic_eta = now + timedelta(minutes=est_mins)
+    order.estimated_pickup_at = dynamic_eta if dynamic_eta < order.prep_deadline_at else order.prep_deadline_at
 
     # Concurrency-safe workload-based counter auto-assignment upon verified payment
     # (Preserves explicit counter pins from location QR scans or direct POS counter selection.)
@@ -241,13 +250,18 @@ def _finalize_confirmed_payment(
             )
         )
 
-    if order.status in ("CREATED", "PAYMENT_PENDING"):
+    if order.status in ("CREATED", "PAYMENT_PENDING", "PAYMENT_FAILED"):
+        reason_msg = (
+            "Payment recovered via Razorpay gateway verification after timeout"
+            if order.status == "PAYMENT_FAILED"
+            else "Payment verified on backend"
+        )
         transition_order_status(
             db,
             order,
             "PAYMENT_CONFIRMED",
             actor_user_id=actor_user_id,
-            reason="Payment verified on backend",
+            reason=reason_msg,
             metadata={"event": "payment_verified", "prep_deadline_at": order.prep_deadline_at.isoformat()},
         )
     if order.status == "PAYMENT_CONFIRMED":
@@ -277,12 +291,9 @@ def _finalize_confirmed_payment(
         except ImportError:
             pass
 
-        try:
-            from app.services.inventory_service import deduct_inventory_for_order
+        from app.services.inventory_service import deduct_inventory_for_order
 
-            deduct_inventory_for_order(db, order, actor_user_id=actor_user_id)
-        except ImportError:
-            pass
+        deduct_inventory_for_order(db, order, actor_user_id=actor_user_id)
 
         record_audit_log(
             db,
@@ -387,6 +398,22 @@ def _record_invalid_webhook_and_alert(
         metadata={"provider": provider, **parsed_snippet},
         dedupe_minutes=10,
     )
+    try:
+        from app.services.command_center_service import record_auto_incident
+
+        record_auto_incident(
+            db,
+            canteen_id=None,
+            category="security_alert",
+            severity="high",
+            title=f"Invalid {provider.title()} webhook signature rejected",
+            description=f"Webhook callback failed cryptographic verification: {reason}",
+            evidence={"provider": provider, **parsed_snippet},
+            related_entity_type="webhook",
+            related_entity_id=f"{provider}_invalid_sig",
+        )
+    except Exception:
+        pass
     db.commit()
 
 
@@ -489,6 +516,22 @@ def _validate_gateway_amount_currency(
         order_id=order.id,
         metadata={"expected": str(payment.amount), "received": str(settled_dec), "source": source},
     )
+    try:
+        from app.services.command_center_service import record_auto_incident
+
+        record_auto_incident(
+            db,
+            canteen_id=order.canteen_id,
+            category="settlement_mismatch",
+            severity="high",
+            title=f"Payment verification mismatch on {order.order_number}",
+            description=detail_msg,
+            evidence={"expected": str(payment.amount), "received": str(settled_dec), "source": source},
+            related_entity_type="order",
+            related_entity_id=order.order_number,
+        )
+    except Exception:
+        pass
     db.commit()
     return False
 
@@ -546,6 +589,10 @@ def verify_razorpay_checkout_payment(
             )
         if gw_pay.get("order_id") and gw_pay.get("order_id") != payload.razorpay_order_id:
             raise HTTPException(status_code=400, detail="Razorpay payment does not belong to this Razorpay order")
+        gw_notes = gw_pay.get("notes") if isinstance(gw_pay.get("notes"), dict) else {}
+        note_ord_num = str(gw_notes.get("order_number") or "").strip()
+        if note_ord_num and note_ord_num != order.order_number:
+            raise HTTPException(status_code=400, detail="Razorpay payment order reference does not match this order")
 
         expected_paise = int((payment.amount * 100).quantize(Decimal("1")))
         gw_status = str(gw_pay.get("status") or "").lower()
@@ -677,6 +724,7 @@ def sync_razorpay_order_payment(
                     payment_reference=pid,
                     actor_user_id=user_id or order.customer_id,
                     raw_summary={"synced_from_razorpay": True, "razorpay_order_id": rzp_oid},
+                    allow_recover_payment_failed=True,
                 )
 
     return serialize_order(db, order)
@@ -767,9 +815,27 @@ def handle_razorpay_webhook(db: Session, raw_body: bytes, x_razorpay_signature: 
 
                 evt.processed = True
                 evt.processed_at = datetime.now(timezone.utc)
-                if order.status in ("CANCELLED", "REJECTED", "PAYMENT_FAILED"):
+                wh_notes = payment_entity.get("notes") if isinstance(payment_entity.get("notes"), dict) else {}
+                note_ord_num = str(wh_notes.get("order_number") or "").strip()
+                if note_ord_num and note_ord_num != order.order_number:
+                    evt.processing_error = "order_number_mismatch"
                     db.commit()
-                    return {"status": "ignored_terminal_order", "event_id": event_id}
+                    return {"status": "discrepancy_flagged", "event_id": event_id}
+                if order.status in ("CANCELLED", "REJECTED"):
+                    try:
+                        _finalize_confirmed_payment(
+                            db,
+                            order=order,
+                            payment=payment,
+                            provider_payment_id=rzp_payment_id,
+                            payment_method=payment_entity.get("method", "razorpay"),
+                            payment_reference=rzp_payment_id or rzp_order_id,
+                            actor_user_id=order.customer_id,
+                            raw_summary={"webhook_event": event_type, "method": payment_entity.get("method")},
+                        )
+                    except HTTPException:
+                        pass
+                    return {"status": "late_capture_conflict_logged", "event_id": event_id}
                 _finalize_confirmed_payment(
                     db,
                     order=order,
@@ -779,6 +845,7 @@ def handle_razorpay_webhook(db: Session, raw_body: bytes, x_razorpay_signature: 
                     payment_reference=rzp_payment_id or rzp_order_id,
                     actor_user_id=order.customer_id,
                     raw_summary={"webhook_event": event_type, "method": payment_entity.get("method")},
+                    allow_recover_payment_failed=True,
                 )
                 return {"status": "processed", "event_id": event_id}
 
@@ -877,8 +944,6 @@ def record_razorpay_failure(
         is_staff=is_staff,
         staff_canteen_id=staff_canteen_id,
         guest_access_token=guest_access_token,
-        provider_order_id=payload.razorpay_order_id,
-        expected_provider_order_id=payment.provider_order_id,
     )
     mark_payment_failed(db, order=order, payment=payment, reason=payload.reason)
     db.expire_all()

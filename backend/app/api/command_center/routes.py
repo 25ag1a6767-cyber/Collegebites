@@ -50,8 +50,9 @@ class IncidentCreateIn(BaseModel):
 
 
 class IncidentUpdateIn(BaseModel):
-    status: Optional[str] = Field(default=None, pattern="^(open|investigating|mitigated|resolved|closed)$")
+    status: Optional[str] = Field(default=None, pattern="^(open|acknowledged|investigating|mitigated|resolved|closed)$")
     resolution_notes: Optional[str] = Field(default=None, max_length=2000)
+    assigned_to_user_id: Optional[UUID] = None
 
 
 class RcaRunIn(BaseModel):
@@ -168,6 +169,7 @@ def update_incident(
         incident_id,
         status=payload.status,
         resolution_notes=payload.resolution_notes,
+        assigned_to_user_id=payload.assigned_to_user_id,
         actor_user_id=principal.user.id,
     )
 

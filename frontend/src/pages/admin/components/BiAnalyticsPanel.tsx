@@ -382,12 +382,15 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
       : "Live";
 
     const sectionNav = [
-  { id: "sec-overview", label: "1. Overview" },
-  { id: "sec-revenue", label: "2. Revenue & Orders" },
-  { id: "sec-ops", label: "3. Operations & Inventory" },
-  { id: "sec-products", label: "4. Item Performance" },
-  { id: "sec-insights", label: "5. Business Insights" },
-];
+      { id: "sec-overview", label: "1. Overview" },
+      { id: "sec-revenue", label: "2. Revenue & Orders" },
+      { id: "sec-ops", label: "3. Operations & Inventory" },
+      { id: "sec-products", label: "4. Item Performance" },
+      { id: "sec-orders", label: "5. Orders & Channels" },
+      { id: "sec-customers", label: "6. Customers & Feedback" },
+      { id: "sec-insights", label: "7. Business Insights" },
+      { id: "sec-drilldown", label: "8. Drill-Down" },
+    ];
 
     return (
       <div className={shellCls}>
@@ -662,7 +665,6 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                   <div className="mt-1">{renderDelta(pc?.revenue_change_percent, pc ? `₹${pc.previous_net_revenue}` : undefined)}</div>
                   <div className={`text-[10px] mt-1 ${mutedText}`}>Verified paid earnings in range</div>
                 </Card>
-                {false && (
                 <Card
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-[#76010d]/40 transition ${cardCls}`}
                   onClick={() => applyOrderDrilldown({ label: "Paid Orders" }, "orders")}
@@ -672,10 +674,8 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                   <div className="mt-1">
                     <Badge tone="slate">{report.today_summary?.total_orders_today ?? 0} orders today</Badge>
                   </div>
-                  <div className={`text-[10px] mt-1 ${mutedText}`}>Cash collected since midnight IST</div>
+                  <div className={`text-[10px] mt-1 ${mutedText}`}>Verified paid sales since midnight IST</div>
                 </Card>
-                )
-              }
                 <Card
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-[#76010d]/40 transition ${cardCls}`}
                   onClick={() => applyOrderDrilldown({ label: "Range Orders" }, "orders")}
@@ -743,7 +743,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                   <div className={`text-[10px] mt-1 ${mutedText}`}>Typical spend per paid order</div>
                 </Card>
 
-                {false && (<Card className={`p-3.5 ${cardCls}`}>
+                <Card className={`p-3.5 ${cardCls}`}>
                   <div className={`text-xs font-bold uppercase tracking-wide ${mutedText}`}>Active Customers</div>
                   <div className={`text-xl font-black mt-1 ${headingText}`}>{report.customers?.active_ordering_customers ?? 0}</div>
                   <div className="mt-1">
@@ -753,7 +753,22 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
                     {report.customers?.repeat_order_rate_percent ?? 0}% bought 2+ times
                   </div>
                 </Card>
-                )}
+
+                <Card className={`p-3.5 ${cardCls}`}>
+                  <div className={`text-xs font-bold uppercase tracking-wide ${mutedText}`}>Payment Success Rate</div>
+                  <div className="text-xl font-black text-emerald-600 mt-1">
+                    {report.payment_stats?.success_rate_percent ?? 100}%
+                  </div>
+                  <div className="mt-1 flex items-center gap-1">
+                    <Badge tone="green">{report.payment_stats?.confirmed_count ?? 0} paid</Badge>
+                    <Badge tone={(report.payment_stats?.failed_count ?? 0) > 0 ? "red" : "slate"}>
+                      {report.payment_stats?.failed_count ?? 0} failed
+                    </Badge>
+                  </div>
+                  <div className={`text-[10px] mt-1 ${mutedText}`}>
+                    {report.payment_stats?.pending_count ?? 0} pending verification
+                  </div>
+                </Card>
 
                 <Card
                   className={`p-3.5 cursor-pointer hover:ring-2 hover:ring-emerald-400 transition ${cardCls}`}

@@ -31,7 +31,7 @@ export const tokensApi = {
   }) => (await mobileApi.post("/pickup/handover", payload)).data,
 
   getBoard: async (canteenId?: string) => {
-    const path = !canteenId || canteenId === "all" ? "/pickup/board" : `/pickup/board/${encodeURIComponent(canteenId)}`;
-    return (await mobileApi.get(path)).data;
+    const query = canteenId && canteenId !== "all" ? `?canteen_id=${encodeURIComponent(canteenId)}` : "";
+    return (await mobileApi.get(`/pickup/public-board${query}`)).data;
   },
 };

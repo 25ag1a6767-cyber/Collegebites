@@ -258,6 +258,39 @@ def remove_coupon_from_cart(
     return calculate_cart_summary(db, canteen_id, user_id=user_id, guest_session_id=guest_session_id)
 
 
+def _validate_food_customizations(
+    food: FoodItem,
+    *,
+    spice_level: Optional[str] = None,
+    sugar_level: Optional[str] = None,
+    removed_ingredients: Optional[list[str]] = None,
+) -> None:
+    """Validate optional customization selections against configured item choices when present."""
+    if spice_level and isinstance(food.spice_levels, list) and len(food.spice_levels) > 0:
+        allowed = {str(v).strip().lower() for v in food.spice_levels if str(v).strip()}
+        if allowed and spice_level.strip().lower() not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid spice level '{spice_level}' for {food.name}. Allowed: {', '.join(str(v) for v in food.spice_levels)}",
+            )
+    if sugar_level and isinstance(food.sugar_levels, list) and len(food.sugar_levels) > 0:
+        allowed = {str(v).strip().lower() for v in food.sugar_levels if str(v).strip()}
+        if allowed and sugar_level.strip().lower() not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid sugar level '{sugar_level}' for {food.name}. Allowed: {', '.join(str(v) for v in food.sugar_levels)}",
+            )
+    if removed_ingredients and isinstance(food.removable_ingredients, list) and len(food.removable_ingredients) > 0:
+        allowed = {str(v).strip().lower() for v in food.removable_ingredients if str(v).strip()}
+        if allowed:
+            for rem in removed_ingredients:
+                if rem and rem.strip().lower() not in allowed:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Ingredient '{rem}' cannot be removed from {food.name}",
+                    )
+
+
 def add_item_to_cart(
     db: Session,
     payload: CartItemAddIn,
@@ -281,6 +314,13 @@ def add_item_to_cart(
         raise HTTPException(status_code=400, detail=f"{food.name} is currently unavailable")
     if not compute_schedule_availability_map(db, [food.id], food_items_map={food.id: food}).get(food.id, True):
         raise HTTPException(status_code=400, detail=f"{food.name} is not available in the current menu schedule or validity window")
+
+    _validate_food_customizations(
+        food,
+        spice_level=payload.spice_level,
+        sugar_level=payload.sugar_level,
+        removed_ingredients=payload.removed_ingredients,
+    )
 
     if payload.variant_id:
         var = db.get(FoodVariant, payload.variant_id)
@@ -380,6 +420,12 @@ def update_cart_item(
         x is not None
         for x in (payload.spice_level, payload.sugar_level, payload.removed_ingredients, payload.addons)
     ):
+        _validate_food_customizations(
+            food,
+            spice_level=payload.spice_level,
+            sugar_level=payload.sugar_level,
+            removed_ingredients=payload.removed_ingredients,
+        )
         for old in list(ci.customizations):
             db.delete(old)
         db.flush()

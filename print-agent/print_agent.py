@@ -4,8 +4,8 @@ CollegeBites Secure Local Kitchen Print Agent
 Runs on the physical kitchen computer connected to a USB, Serial, OS-spooler,
 or LAN TCP/9100 ESC/POS thermal printer. Authenticates to the CollegeBites cloud
 backend using X-Print-Agent-Id + X-Print-Agent-Token, polls/heartbeats printer &
-paper-roll status, streams the exact canonical customer receipt segment-by-segment,
-pauses safely on out-of-paper without losing progress, and automatically resumes
+paper-roll status, streams kitchen preparation receipts (with Kitchen Ready QR `CBK`,
+never customer pickup QR `CBQR`) segment-by-segment, pauses safely on out-of-paper
 from the exact segment/byte checkpoint as soon as a new paper roll is loaded.
 """
 
@@ -444,7 +444,7 @@ def run_agent_loop() -> None:
                     start_idx = int(data.get("resume_from_segment_index", 0))
                     segments = data["segments"]
                     log.info(
-                        "Printing kitchen copy of customer receipt %s (job=%s, start_segment=%d/%d)",
+                        "Printing kitchen preparation receipt %s (job=%s, start_segment=%d/%d)",
                         order_no,
                         job_id,
                         start_idx,
@@ -462,8 +462,8 @@ def run_agent_loop() -> None:
                                     "supports_resume_offset": transport.supports_resume_offset,
                                 },
                             )
-                        except Exception:
-                            pass
+                        except Exception as prog_exc:
+                            log.debug("Progress checkpoint post failed for job %s (seg=%d): %s", job_id, seg_idx, prog_exc)
 
                     result = transport.send_segments(segments, start_idx, _on_progress)
                     if result["status"] == "completed":

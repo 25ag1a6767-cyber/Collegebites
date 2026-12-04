@@ -226,6 +226,39 @@ def _stream_with_watermark(
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
 
 
+@router.get("/public-board/stream")
+async def stream_public_pickup_board(
+    request: Request,
+    canteen_id: Optional[UUID] = Query(default=None),
+    last_version: Optional[str] = Query(default=None),
+    once: bool = Query(default=False),
+    max_seconds: Optional[float] = Query(default=None, ge=0.2, le=55.0),
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+    db: Session = Depends(get_db),
+):
+    """Public PII-free Server-Sent Events stream for cafeteria pickup TV displays (/board)."""
+    _release_request_db_before_stream(request, db)
+
+    def _fetch(sess: Session) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+        from app.services import pickup_service
+
+        snap = pickup_service.get_public_pickup_board(sess, canteen_id=canteen_id)
+        return snap.version, snap.model_dump(mode="json")
+
+    return _stream_with_watermark(
+        request=request,
+        topic=f"board:{canteen_id}" if canteen_id is not None else "board:all",
+        event_name="public_board.snapshot",
+        last_version=last_version,
+        last_event_id=last_event_id,
+        once=once,
+        max_seconds=max_seconds,
+        compute_version=lambda sess: realtime_service.compute_board_watermark(sess, canteen_id),
+        fetch_payload=_fetch,
+        is_private=False,
+    )
+
+
 @router.get("/board/stream")
 async def stream_digital_board(
     request: Request,

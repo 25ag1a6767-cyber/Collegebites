@@ -122,6 +122,7 @@ class RequestObservabilityMiddleware:
 async def lifespan(_app: FastAPI):
     ws_manager.set_loop(asyncio.get_running_loop())
     if not os.environ.get("PYTEST_CURRENT_TEST") and settings.ENVIRONMENT.lower() != "test":
+        settings.validate_production_secrets()
         try:
             ensure_production_schema(engine)
         except Exception as exc:
@@ -156,8 +157,25 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Origin",
+            "Cache-Control",
+            "If-None-Match",
+            "X-Requested-With",
+            "X-Request-ID",
+            "X-Guest-Session-ID",
+            "X-Guest-Order-Token",
+            "X-Idempotency-Key",
+            "X-Print-Agent-Id",
+            "X-Print-Agent-Token",
+            "X-Razorpay-Signature",
+            "X-Cron-Secret",
+        ],
+        expose_headers=["X-Request-ID", "X-Response-Time-Ms", "ETag", "Content-Disposition"],
     )
 
     app.include_router(api_router, prefix=settings.API_PREFIX)

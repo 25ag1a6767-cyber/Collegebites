@@ -98,6 +98,36 @@ export interface OwnerOverviewResponse {
       excluded_from_revenue: boolean;
       has_data: boolean;
     };
+    peak_ordering_hour?: {
+      hour: number | null;
+      label: string | null;
+      orders_count: number;
+      revenue: number | null;
+      period_label: string;
+      has_data: boolean;
+    };
+    payment_success_rate?: {
+      rate_percent: number | null;
+      today_rate_percent: number | null;
+      confirmed_count: number;
+      failed_count: number;
+      has_data: boolean;
+    };
+    order_completion_rate?: {
+      rate_percent: number | null;
+      today_rate_percent: number | null;
+      completed_count: number;
+      paid_orders_count: number;
+      has_data: boolean;
+    };
+    active_customers?: {
+      today_count: number;
+      last_30d_count: number;
+      repeat_customers_30d: number;
+      repeat_rate_percent: number | null;
+      guest_orders_30d: number;
+      has_data: boolean;
+    };
   };
   charts: {
     today_hourly_sales: {
@@ -279,4 +309,95 @@ export interface OwnerOperationsResponse {
     completed_orders: number;
     delayed_orders: number;
   }[];
+}
+
+export interface OwnerAdvancedResponse {
+  period: OwnerPeriodMeta;
+  demand_forecasting: {
+    canteen_name: string;
+    status: string;
+    message?: string | null;
+    historical_days_available?: number | null;
+    minimum_required_days?: number;
+    active_model?: {
+      algorithm: string;
+      model_version: string;
+      historical_days_used: number;
+      mae: number | null;
+      mape: number | null;
+    } | null;
+    next_day_top_items: {
+      food_item_name: string;
+      predicted_quantity: number;
+      recommended_prep_quantity?: number;
+      confidence_level?: string;
+    }[];
+    seven_day_top_items: {
+      food_item_name: string;
+      total_predicted_quantity: number;
+    }[];
+    potential_shortages: {
+      ingredient_name: string;
+      usable_stock: string;
+      forecasted_7d_requirement: string;
+      projected_deficit: string;
+      unit: string;
+    }[];
+  }[];
+  inventory_trends: {
+    has_data: boolean;
+    total_tracked_ingredients: number;
+    total_stock_valuation: number;
+    low_stock_count: number;
+    expiring_soon_batches: number;
+    expired_batches: number;
+    low_stock_items: {
+      ingredient_name: string;
+      current_quantity: number;
+      reorder_level: number;
+      unit: string;
+    }[];
+    daily_movement_trend: {
+      date: string;
+      label: string;
+      consumed_units: number;
+      restocked_units: number;
+    }[];
+  };
+  waste_analysis: {
+    has_data: boolean;
+    total_waste_events: number;
+    prepared_food_wasted_portions: number;
+    ingredient_wasted_quantity: number;
+    estimated_waste_cost: number;
+    cost_is_estimated: boolean;
+    top_wasted_items: {
+      item_name: string;
+      source_type: string;
+      total_quantity: string;
+      unit: string;
+      estimated_loss: string;
+    }[];
+    daily_trend: {
+      date: string;
+      label: string;
+      estimated_loss: number;
+      waste_events: number;
+    }[];
+  };
+  customer_activity: {
+    has_data: boolean;
+    active_registered_customers: number;
+    new_customers: number;
+    returning_customers: number;
+    repeat_customers_in_period: number;
+    repeat_rate_percent: number | null;
+    avg_orders_per_customer: number | null;
+    guest_orders_count: number;
+    daily_active_customers: {
+      date: string;
+      label: string;
+      active_customers: number;
+    }[];
+  };
 }

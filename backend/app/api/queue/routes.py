@@ -166,7 +166,7 @@ def reassign_order_counter(
     order_id: UUID,
     payload: CounterReassignIn,
     principal: AuthenticatedPrincipal = Depends(
-        require_roles(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER, ROLE_KITCHEN_STAFF)
+        require_roles(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER)
     ),
     db: Session = Depends(get_db),
 ):

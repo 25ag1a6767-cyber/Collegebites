@@ -171,6 +171,19 @@ export const useOfflineStore = create<OfflineStoreState>()(
         recoveryLogs: state.recoveryLogs,
         cachedKeys: state.cachedKeys,
       }),
+      onRehydrateStorage: () => (state) => {
+        if (!state) return;
+        // Never strand queued staff actions in "syncing" after a browser refresh or crash
+        const hasStuck = state.pendingQueue.some((item) => item.status === "syncing");
+        if (hasStuck || state.isFlushingQueue) {
+          useOfflineStore.setState({
+            isFlushingQueue: false,
+            pendingQueue: state.pendingQueue.map((item) =>
+              item.status === "syncing" ? { ...item, status: "pending" } : item
+            ),
+          });
+        }
+      },
     }
   )
 );

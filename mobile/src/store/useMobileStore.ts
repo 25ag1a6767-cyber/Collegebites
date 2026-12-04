@@ -77,7 +77,17 @@ export const useMobileStore = create<MobileState>((set, get) => ({
   hydrated: false,
 
   hydrate: async () => {
-    const [access, refresh, userRaw, guestTokRaw, guestSess, orderKeysRaw, onboardingRaw] = await Promise.all([
+    const [
+      access,
+      refresh,
+      userRaw,
+      guestTokRaw,
+      guestSess,
+      orderKeysRaw,
+      onboardingRaw,
+      canteensRaw,
+      menuKeysRaw,
+    ] = await Promise.all([
       getSecure("cb_access"),
       getSecure("cb_refresh"),
       getSecure("cb_user"),
@@ -85,6 +95,8 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       getSecure("cb_guest_session"),
       getSecure("cb_order_keys"),
       getSecure("cb_onboarding_seen"),
+      getSecure("cb_cached_canteens"),
+      getSecure("cb_cached_menu_keys"),
     ]);
 
     let finalGuestSess = guestSess;
@@ -141,6 +153,29 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       })
     );
 
+    let loadedCanteens: any[] = [];
+    if (canteensRaw) {
+      try {
+        loadedCanteens = JSON.parse(canteensRaw);
+      } catch {
+        loadedCanteens = [];
+      }
+    }
+    const menuKeys: string[] = menuKeysRaw ? (() => { try { return JSON.parse(menuKeysRaw); } catch { return []; } })() : [];
+    const loadedMenus: Record<string, any[]> = {};
+    await Promise.all(
+      menuKeys.slice(-4).map(async (cid) => {
+        const raw = await getSecure(`cb_cached_menu_${cid}`).catch(() => null);
+        if (raw) {
+          try {
+            loadedMenus[cid] = JSON.parse(raw);
+          } catch {
+            // ignore corrupted entry
+          }
+        }
+      })
+    );
+
     set({
       accessToken: validAccess,
       refreshToken: validRefresh,
@@ -148,6 +183,8 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       guestSessionId: finalGuestSess,
       guestOrderTokens: guestTokRaw ? JSON.parse(guestTokRaw) : {},
       cachedOrders: loadedOrders,
+      cachedCanteens: loadedCanteens,
+      cachedMenuByCanteen: loadedMenus,
       onboardingSeen: onboardingRaw === "true",
       hydrated: true,
     });
@@ -230,7 +267,7 @@ export const useMobileStore = create<MobileState>((set, get) => ({
     setSecure("cb_cached_canteens", JSON.stringify(compact)).catch(() => {});
   },
   saveCachedMenu: (canteenId, items) => {
-    const compact = (items || []).slice(0, 20).map((i: any) => ({
+    const compact = (items || []).slice(0, 12).map((i: any) => ({
       id: i.id,
       name: i.name,
       base_price: i.base_price,
@@ -239,7 +276,13 @@ export const useMobileStore = create<MobileState>((set, get) => ({
       prep_time_minutes: i.prep_time_minutes,
       category_name: i.category_name,
     }));
-    set((s) => ({ cachedMenuByCanteen: { ...s.cachedMenuByCanteen, [canteenId]: compact } }));
+    const nextMap = { ...get().cachedMenuByCanteen, [canteenId]: compact };
+    set({ cachedMenuByCanteen: nextMap });
+    const serialized = JSON.stringify(compact);
+    if (serialized.length <= 1900) {
+      setSecure(`cb_cached_menu_${canteenId}`, serialized).catch(() => {});
+      setSecure("cb_cached_menu_keys", JSON.stringify(Object.keys(nextMap).slice(-4))).catch(() => {});
+    }
   },
   setOnlineStatus: (isOnline) => set({ isOnline }),
 }));

@@ -13,6 +13,7 @@ const HIDDEN_PREFIXES = [
   "/pickup",
   "/inventory",
   "/admin",
+  "/command-center",
   "/staff",
   "/token-board",
   "/food-safety",
@@ -20,6 +21,7 @@ const HIDDEN_PREFIXES = [
   "/notifications",
   "/login",
   "/register",
+  "/reset-password",
   "/owner",
 ];
 

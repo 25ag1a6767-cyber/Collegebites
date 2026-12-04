@@ -309,6 +309,22 @@ def run_auto_reconciliation(
                 order_id=order.id,
                 metadata={"payment_id": str(payment.id), "settled": str(settled_amount), "expected": str(order.total_amount)},
             )
+            try:
+                from app.services.command_center_service import record_auto_incident
+
+                record_auto_incident(
+                    db,
+                    canteen_id=order.canteen_id,
+                    category="settlement_mismatch",
+                    severity="high",
+                    title=f"Reconciliation discrepancy on {order.order_number}",
+                    description=f"Settled INR {settled_amount} vs Order INR {order.total_amount}.",
+                    evidence={"payment_id": str(payment.id), "settled": str(settled_amount), "expected": str(order.total_amount)},
+                    related_entity_type="order",
+                    related_entity_id=order.order_number,
+                )
+            except Exception:
+                pass
         elif order.status in ("CANCELLED", "REJECTED", "PAYMENT_FAILED") or late_conflicts:
             discrepancy += 1
             _upsert_reconciliation(

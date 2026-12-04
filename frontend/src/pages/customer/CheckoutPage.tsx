@@ -192,6 +192,28 @@ export const CheckoutPage: React.FC = () => {
     pushToast("Razorpay public key is not configured in this environment.", "error");
   };
 
+  const syncPendingPaymentStatus = async () => {
+    if (!pendingOrder) return;
+    setBusy(true);
+    try {
+      const headers = pendingOrder.guest_access_token
+        ? { "X-Guest-Token": pendingOrder.guest_access_token }
+        : undefined;
+      const res = await api.post<Order>(`/payments/razorpay/sync/${pendingOrder.id}`, {}, { headers });
+      if (res.data.payment_status === "CONFIRMED") {
+        pushToast(`Payment verified! Pickup Token: ${res.data.pickup_token_code}`, "success");
+        setPendingOrder(null);
+        navigate(`/orders/${res.data.order_number}`);
+      } else {
+        pushToast("No captured Razorpay payment found yet. Complete payment or check order status.", "info");
+      }
+    } catch (err) {
+      pushToast(getApiError(err, "Could not sync Razorpay payment status"), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const simulatePaymentFailure = async () => {
     if (!pendingOrder) return;
     setBusy(true);
@@ -482,6 +504,9 @@ export const CheckoutPage: React.FC = () => {
                 onClick={() => navigate(`/orders/${pendingOrder.order_number}`)}
               >
                 View Order Status
+              </Button>
+              <Button variant="outline" disabled={busy || !isOnline} onClick={() => void syncPendingPaymentStatus()}>
+                Check Payment Status
               </Button>
               <Button variant="outline" disabled={busy} onClick={simulatePaymentFailure}>
                 Cancel / Fail

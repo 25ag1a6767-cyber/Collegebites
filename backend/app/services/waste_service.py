@@ -612,6 +612,35 @@ def get_waste_analytics(
         }
         for v in sorted(item_agg.values(), key=lambda x: (-x["estimated_loss"], -x["total_quantity"]))[:15]
     ]
+    most_wasted_ingredients = [
+        it for it in most_wasted_items if it["source_type"] == "ingredient"
+    ][:10]
+
+    # Ingredient wastage percentage against actual ingredient stock consumed + wasted in window
+    _w_tz = get_college_tz()
+    _w_start_dt = datetime.combine(s_date, time.min, tzinfo=_w_tz)
+    _w_end_dt = datetime.combine(e_date, time.max, tzinfo=_w_tz)
+    ing_consumed_qty = Decimal(
+        str(
+            db.scalar(
+                select(func.coalesce(func.sum(func.abs(StockMovement.quantity_delta)), 0))
+                .join(InventoryItem, InventoryItem.id == StockMovement.inventory_item_id)
+                .where(
+                    InventoryItem.canteen_id == canteen_id,
+                    StockMovement.movement_type.in_(("order_deduct", "order_deduction")),
+                    StockMovement.created_at >= _w_start_dt,
+                    StockMovement.created_at <= _w_end_dt,
+                )
+            )
+            or 0
+        )
+    )
+    ing_denom = ing_consumed_qty + ingredient_wasted_qty
+    ingredient_wastage_percent = (
+        float(((ingredient_wasted_qty / ing_denom) * Decimal("100")).quantize(Decimal("0.01")))
+        if ing_denom > Decimal("0")
+        else 0.0
+    )
 
     total_est_cost = (prepared_waste_cost + ingredient_waste_cost).quantize(Decimal("0.01"))
     return {
@@ -627,12 +656,16 @@ def get_waste_analytics(
             "total_food_wasted": int(prepared_wasted_qty),
             "food_wastage_percent": food_wastage_percent,
             "ingredient_wasted_quantity": f"{ingredient_wasted_qty:.3f}",
+            "ingredient_wastage_percent": ingredient_wastage_percent,
             "prepared_food_waste_cost": f"{prepared_waste_cost:.2f}",
             "ingredient_waste_cost": f"{ingredient_waste_cost:.2f}",
             "estimated_wastage_cost": f"{total_est_cost:.2f}",
+            "cost_is_estimated": True,
+            "cost_methodology_note": "Ingredient waste uses recorded inventory unit_cost; prepared food without a recipe falls back to an estimated 40% cost ratio and is marked estimated (not measured savings).",
             "total_waste_events": len(filtered_waste),
         },
         "most_wasted_items": most_wasted_items,
+        "most_wasted_ingredients": most_wasted_ingredients,
         "daily_trend": daily_trend,
         "weekly_trend": weekly_trend,
         "monthly_trend": monthly_trend,
@@ -707,16 +740,21 @@ def get_consumption_report(
         }
         for inv_id in inv_ids
     }
+    daily_ing_map: dict[tuple[str, UUID], Decimal] = {}
     for mv in mv_rows:
         bucket = agg[mv.inventory_item_id]
         delta = Decimal(str(mv.quantity_delta or 0))
         mtype = mv.movement_type
+        mv_dt = mv.created_at.replace(tzinfo=timezone.utc) if mv.created_at.tzinfo is None else mv.created_at
+        d_str = mv_dt.astimezone(tz).date().isoformat()
         if mtype in ("opening", "purchase", "restock", "transfer_in"):
             bucket["stocked_in"] += max(Decimal("0.000"), delta)
         elif mtype in ("order_deduct", "order_deduction"):
             bucket["order_deducted"] += abs(delta)
+            daily_ing_map[(d_str, mv.inventory_item_id)] = daily_ing_map.get((d_str, mv.inventory_item_id), Decimal("0.000")) + abs(delta)
         elif mtype in ("damaged", "expired", "wastage"):
             bucket["wasted"] += abs(delta)
+            daily_ing_map[(d_str, mv.inventory_item_id)] = daily_ing_map.get((d_str, mv.inventory_item_id), Decimal("0.000")) + abs(delta)
         elif mtype == "transfer_out":
             bucket["transferred_out"] += abs(delta)
         else:
@@ -777,12 +815,24 @@ def get_consumption_report(
             }
         )
 
+    inv_name_unit = {inv.id: (ing_name, inv.unit) for inv, ing_name in inv_rows}
+    daily_consumption_by_ingredient = [
+        {
+            "date": d_str,
+            "inventory_item_id": str(inv_id),
+            "ingredient_name": inv_name_unit[inv_id][0],
+            "unit": inv_name_unit[inv_id][1],
+            "consumed_quantity": f"{qty:.3f}",
+        }
+        for (d_str, inv_id), qty in sorted(daily_ing_map.items(), key=lambda kv: (kv[0][0], -kv[1]))
+    ]
     items.sort(key=lambda r: (-Decimal(r["estimated_waste_cost"]), -Decimal(r["actual_consumed"])))
     return {
         "canteen_id": str(canteen_id),
         "start_date": s_date.isoformat(),
         "end_date": e_date.isoformat(),
         "items": items,
+        "daily_consumption_by_ingredient": daily_consumption_by_ingredient,
     }
 
 
@@ -936,4 +986,80 @@ def export_wastage_csv(db: Session, *, canteen_id: UUID, analytics: dict, wastag
             r.get("responsible_staff_name") or "",
             r.get("recorded_by_name") or "",
         ])
+    return buf.getvalue()
+
+
+def export_wastage_pdf(db: Session, *, canteen_id: UUID, analytics: dict, wastage_records: list[dict]) -> bytes:
+    """Generate a standalone ReportLab PDF report for food & ingredient waste intelligence."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    canteen = db.get(Canteen, canteen_id)
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    w, h = A4
+    y = h - 46
+
+    c.setFont("Helvetica-Bold", 15)
+    c.drawString(40, y, f"CollegeBites Food Waste Intelligence Report")
+    y -= 18
+    c.setFont("Helvetica", 10)
+    c.drawString(40, y, f"Canteen: {canteen.name if canteen else canteen_id}  |  Window: {analytics['start_date']} to {analytics['end_date']}")
+    y -= 24
+
+    s = analytics["summary"]
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(40, y, "Summary Metrics (Verified Database Records)")
+    y -= 16
+    c.setFont("Helvetica", 10)
+    for line in (
+        f"Prepared Portions: {s['total_food_prepared']}   |   Sold Portions: {s['total_food_sold']}   |   Unsold: {s['unsold_food_quantity']}",
+        f"Prepared Food Wasted: {s['total_food_wasted']} ({s['food_wastage_percent']}%)   |   Ingredient Wasted: {s['ingredient_wasted_quantity']} ({s.get('ingredient_wastage_percent', 0.0)}%)",
+        f"Estimated Total Waste Cost: INR {s['estimated_wastage_cost']}  (Prepared: INR {s['prepared_food_waste_cost']}, Ingredient: INR {s['ingredient_waste_cost']})",
+        f"Total Waste Events: {s['total_waste_events']}",
+    ):
+        c.drawString(44, y, line)
+        y -= 14
+
+    y -= 8
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(40, y, "Most Wasted Items & Ingredients")
+    y -= 16
+    c.setFont("Helvetica", 9.5)
+    if analytics.get("most_wasted_items"):
+        for it in analytics["most_wasted_items"][:12]:
+            if y < 70:
+                c.showPage()
+                y = h - 50
+                c.setFont("Helvetica", 9.5)
+            c.drawString(
+                44,
+                y,
+                f"- [{it['source_type']}] {it['item_name']}: {it['total_quantity']} {it['unit']} | Est. Loss INR {it['estimated_loss']} ({it['waste_count']} events)",
+            )
+            y -= 13
+    else:
+        c.drawString(44, y, "No waste events recorded in this period.")
+        y -= 14
+
+    y -= 10
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(40, y, "Recent Waste Entries")
+    y -= 15
+    c.setFont("Helvetica", 9)
+    for r in wastage_records[:20]:
+        if y < 60:
+            c.showPage()
+            y = h - 50
+            c.setFont("Helvetica", 9)
+        nm = r.get("food_item_name") or r.get("ingredient_name") or "Item"
+        c.drawString(
+            44,
+            y,
+            f"{str(r.get('waste_date') or r.get('created_at', ''))[:10]} | {r.get('loss_type', '')} | {nm[:28]} | Qty {r.get('quantity')} | INR {r.get('estimated_loss')} | {str(r.get('reason') or '')[:35]}",
+        )
+        y -= 12
+
+    c.showPage()
+    c.save()
     return buf.getvalue()

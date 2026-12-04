@@ -747,6 +747,43 @@ def export_canteen_wastage_csv(
     )
 
 
+@router.get("/canteens/{canteen_id}/waste-report.pdf")
+def export_canteen_wastage_pdf(
+    canteen_id: UUID,
+    period: str = Query(default="daily", pattern="^(daily|weekly|monthly)$"),
+    start_date: Optional[date] = Query(default=None),
+    end_date: Optional[date] = Query(default=None),
+    principal: AuthenticatedPrincipal = Depends(require_roles(*INV_ROLES)),
+    db: Session = Depends(get_db),
+):
+    enforce_canteen_scope(principal, canteen_id)
+    analytics = waste_service.get_waste_analytics(
+        db,
+        canteen_id=canteen_id,
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    records = inventory_service.list_wastage_records(
+        db,
+        canteen_id,
+        limit=500,
+        start_date=date.fromisoformat(analytics["start_date"]),
+        end_date=date.fromisoformat(analytics["end_date"]),
+    )
+    pdf_bytes = waste_service.export_wastage_pdf(
+        db,
+        canteen_id=canteen_id,
+        analytics=analytics,
+        wastage_records=records,
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=collegebites-food-waste-report.pdf"},
+    )
+
+
 @router.get("/canteens/{canteen_id}/adjustments")
 def list_adjustments(
     canteen_id: UUID,

@@ -23,7 +23,9 @@ class Settings(BaseSettings):
     API_BASE_URL: str = "http://localhost:8000"
 
     DATABASE_URL: str = "postgresql+psycopg://postgres@127.0.0.1:5432/collegebites"
+    DATABASE_URL_UNPOOLED: str = ""
     TEST_DATABASE_URL: str = "postgresql+psycopg://postgres@127.0.0.1:5432/collegebites_test"
+    PAYMENT_PENDING_TIMEOUT_MINUTES: int = 30
     DB_POOL_SIZE: int = 12
     DB_MAX_OVERFLOW: int = 18
     DB_POOL_TIMEOUT: int = 15
@@ -141,6 +143,27 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT.lower() == "production"
+
+    def validate_production_secrets(self) -> None:
+        """Fail closed in production if insecure default signing secrets are still configured."""
+        if not self.is_production:
+            return
+        if (
+            not self.SECRET_KEY
+            or self.SECRET_KEY.startswith("dev-only-")
+            or len(self.SECRET_KEY.strip()) < 32
+        ):
+            raise RuntimeError(
+                "SECRET_KEY must be set to a strong non-default secret (>= 32 chars) in production."
+            )
+        if (
+            not self.QR_SIGNING_SECRET
+            or self.QR_SIGNING_SECRET.startswith("dev-only-")
+            or len(self.QR_SIGNING_SECRET.strip()) < 32
+        ):
+            raise RuntimeError(
+                "QR_SIGNING_SECRET must be set to a strong non-default secret (>= 32 chars) in production."
+            )
 
 
 @lru_cache

@@ -26,9 +26,15 @@ const STEPS = [
 export default function OrderDetailScreen() {
   const { orderNumber } = useLocalSearchParams<{ orderNumber: string }>();
   const router = useRouter();
-  const { accessToken, guestOrderTokens, cachedOrders, saveCachedOrder } = useMobileStore();
+  const { accessToken, guestOrderTokens, cachedOrders, saveCachedOrder, setCanteen } = useMobileStore();
   const gToken = orderNumber ? guestOrderTokens[orderNumber] : undefined;
   const suffix = gToken ? `?guest_token=${encodeURIComponent(gToken)}` : "";
+  const webAppBase =
+    process.env.EXPO_PUBLIC_WEB_URL ||
+    (API_BASE_URL.includes(":8000")
+      ? API_BASE_URL.replace(/\/api\/v1$/, "").replace(":8000", ":5173")
+      : API_BASE_URL.replace(/\/api\/v1$/, "")) ||
+    "https://collegebites-smart-campus.vercel.app";
   const [paying, setPaying] = useState(false);
   const [errMsg, setErrMsg] = useState("");
 
@@ -294,8 +300,7 @@ export default function OrderDetailScreen() {
           {order.razorpay_key_id ? (
             <Pressable
               onPress={() => {
-                const webUrl = API_BASE_URL.replace(/\/api\/v1$/, "").replace(":8000", ":5173");
-                Linking.openURL(`${webUrl}/orders/${order.order_number}${suffix}`);
+                Linking.openURL(`${webAppBase}/orders/${order.order_number}${suffix}`);
               }}
               style={styles.payBtn}
             >
@@ -389,15 +394,43 @@ export default function OrderDetailScreen() {
                   : `Subtotal: ₹${invoice.subtotal_amount} • Total Paid: ₹${invoice.total_amount} (Inclusive of applicable statutory taxes)`}
               </Text>
               <Pressable
-                onPress={() => {
-                  const invSuffix = gToken ? `?guest_access_token=${encodeURIComponent(gToken)}` : "";
-                  const pdfUrl = `${API_BASE_URL}/invoices/${encodeURIComponent(invoice.id || order.id)}/pdf${invSuffix}`;
-                  Linking.openURL(pdfUrl);
+                onPress={async () => {
+                  setErrMsg("");
+                  if (Platform.OS === "web") {
+                    try {
+                      const blob = await profileApi.downloadOrderInvoicePdfBlob(String(invoice.id || order.id), gToken);
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `Receipt-${invoice.invoice_number}.pdf`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    } catch (e: unknown) {
+                      setErrMsg(getMobileApiError(e, "Could not download order receipt PDF"));
+                    }
+                    return;
+                  }
+                  if (gToken) {
+                    const pdfUrl = `${API_BASE_URL}/invoices/${encodeURIComponent(
+                      invoice.id || order.id
+                    )}/pdf?guest_access_token=${encodeURIComponent(gToken)}`;
+                    await Linking.openURL(pdfUrl);
+                    return;
+                  }
+                  try {
+                    await Share.share({
+                      message: `COLLEGEBITES ORDER INVOICE\nInvoice #: ${invoice.invoice_number}\nOrder #: ${order.order_number}\nToken: ${order.pickup_token_code || "-"}\nCanteen: ${order.canteen_name} / ${order.counter_name}\nSubtotal: ₹${invoice.subtotal_amount}\nTotal Paid: ₹${invoice.total_amount}\n(Prices inclusive of applicable statutory taxes)`,
+                    });
+                  } catch {
+                    // dismissed
+                  }
                 }}
                 style={[styles.pdfBtn, { backgroundColor: "#0f766e", paddingVertical: 10 }]}
               >
                 <Text style={{ color: "#fff", fontWeight: "800", fontSize: 12 }}>
-                  Download Official Tax Invoice PDF ({invoice.invoice_number})
+                  {Platform.OS === "web" || gToken
+                    ? `Download Order Receipt / Invoice PDF (${invoice.invoice_number})`
+                    : `Share Order Invoice (${invoice.invoice_number})`}
                 </Text>
               </Pressable>
             </View>
@@ -410,7 +443,32 @@ export default function OrderDetailScreen() {
         </View>
       )}
 
-      <View style={{ flexDirection: "row", gap: 8 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {(order.items?.length || 0) > 0 && (
+          <Pressable
+            disabled={paying}
+            onPress={async () => {
+              setPaying(true);
+              setErrMsg("");
+              try {
+                const res = await ordersApi.reorder(order.id, gToken);
+                if (Number(res?.added_count || 0) === 0) {
+                  setErrMsg("Items from this order are currently unavailable to reorder.");
+                  return;
+                }
+                setCanteen(order.canteen_id);
+                router.push("/cart");
+              } catch (e: unknown) {
+                setErrMsg(getMobileApiError(e, "Could not reorder items right now"));
+              } finally {
+                setPaying(false);
+              }
+            }}
+            style={[styles.cancelBtn, { flex: 1, backgroundColor: "#fdf8f0", borderWidth: 1, borderColor: "#76010d" }]}
+          >
+            <Text style={{ fontWeight: "800", color: "#76010d" }}>Reorder Items</Text>
+          </Pressable>
+        )}
         {["PAYMENT_PENDING", "PLACED", "ACCEPTED"].includes(order.status) && (
           <Pressable onPress={cancelOrder} style={[styles.cancelBtn, { flex: 1 }]}>
             <Text style={{ fontWeight: "700", color: "#991b1b" }}>Cancel Order</Text>

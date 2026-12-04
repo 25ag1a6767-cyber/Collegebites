@@ -353,8 +353,11 @@ def confirm_handover(db: Session, payload: HandoverConfirmRequest, staff_user_id
     transition_order_status(db, order, "COMPLETED", actor_user_id=staff_user_id, reason="Food handed over at pickup counter")
     token_row.status = "HANDED_OVER"
     qr_rec = db.scalar(select(OrderQRCode).where(OrderQRCode.order_id == order.id).with_for_update())
-    if qr_rec and qr_rec.kitchen_qr_used_at is None:
-        qr_rec.kitchen_qr_used_at = now
+    if qr_rec:
+        if qr_rec.kitchen_qr_used_at is None:
+            qr_rec.kitchen_qr_used_at = now
+        if qr_rec.revoked_at is None:
+            qr_rec.revoked_at = now
 
     resv = db.scalar(select(SlotReservation).where(SlotReservation.order_id == order.id))
     if resv and resv.status == "reserved":

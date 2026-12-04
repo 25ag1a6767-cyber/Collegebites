@@ -15,7 +15,12 @@ export const QueueTab: React.FC<{ activeCanteenId: string; queueDash: any; refet
   const qc = useQueryClient();
   const { pushToast } = useToast();
   const [maxConcurrent, setMaxConcurrent] = useState(String(queueDash?.max_concurrent_orders || 80));
+  const [ordersPerSlotCap, setOrdersPerSlotCap] = useState(String(queueDash?.orders_per_slot_capacity || 40));
   const [defaultPrepMins, setDefaultPrepMins] = useState("10");
+  const [peakBufferMins, setPeakBufferMins] = useState(String(queueDash?.peak_hour_buffer_minutes ?? 5));
+  const [crowdMod, setCrowdMod] = useState(String(queueDash?.crowd_moderate_threshold || 12));
+  const [crowdHigh, setCrowdHigh] = useState(String(queueDash?.crowd_high_threshold || 25));
+  const [crowdVeryHigh, setCrowdVeryHigh] = useState(String(queueDash?.crowd_very_high_threshold || 40));
   const [slotDate, setSlotDate] = useState(new Date().toISOString().slice(0, 10));
   const [startTime, setStartTime] = useState("12:00");
   const [endTime, setEndTime] = useState("13:00");
@@ -54,10 +59,27 @@ export const QueueTab: React.FC<{ activeCanteenId: string; queueDash: any; refet
     if (queueDash?.max_concurrent_orders) {
       setMaxConcurrent(String(queueDash.max_concurrent_orders));
     }
+    if (queueDash?.orders_per_slot_capacity) {
+      setOrdersPerSlotCap(String(queueDash.orders_per_slot_capacity));
+    }
     if (queueDash?.estimated_wait_minutes) {
       setDefaultPrepMins(String(Math.max(1, Math.min(60, Number(queueDash.estimated_wait_minutes) || 10))));
     }
-  }, [queueDash?.max_concurrent_orders, queueDash?.estimated_wait_minutes]);
+    if (queueDash?.peak_hour_buffer_minutes != null) {
+      setPeakBufferMins(String(queueDash.peak_hour_buffer_minutes));
+    }
+    if (queueDash?.crowd_moderate_threshold) setCrowdMod(String(queueDash.crowd_moderate_threshold));
+    if (queueDash?.crowd_high_threshold) setCrowdHigh(String(queueDash.crowd_high_threshold));
+    if (queueDash?.crowd_very_high_threshold) setCrowdVeryHigh(String(queueDash.crowd_very_high_threshold));
+  }, [
+    queueDash?.max_concurrent_orders,
+    queueDash?.orders_per_slot_capacity,
+    queueDash?.estimated_wait_minutes,
+    queueDash?.peak_hour_buffer_minutes,
+    queueDash?.crowd_moderate_threshold,
+    queueDash?.crowd_high_threshold,
+    queueDash?.crowd_very_high_threshold,
+  ]);
 
   const activeQueue: any[] = queueDash?.active_orders_queue || [];
   const delayedOrders: any[] = queueDash?.delayed_orders || [];
@@ -430,14 +452,36 @@ export const QueueTab: React.FC<{ activeCanteenId: string; queueDash: any; refet
             </Button>
           </div>
 
-          <div className="grid grid-cols-2 gap-2 border-t border-slate-100 pt-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 border-t border-slate-100 pt-3">
             <label className="text-[11px] font-semibold text-slate-600 space-y-1">
               <span>Max Concurrent Orders</span>
-              <Input type="number" value={maxConcurrent} onChange={(e) => setMaxConcurrent(e.target.value)} />
+              <Input type="number" min={1} max={500} value={maxConcurrent} onChange={(e) => setMaxConcurrent(e.target.value)} />
+            </label>
+            <label className="text-[11px] font-semibold text-slate-600 space-y-1">
+              <span>Orders / Slot Cap</span>
+              <Input type="number" min={1} max={500} value={ordersPerSlotCap} onChange={(e) => setOrdersPerSlotCap(e.target.value)} />
             </label>
             <label className="text-[11px] font-semibold text-slate-600 space-y-1">
               <span>Default Prep (mins)</span>
-              <Input type="number" value={defaultPrepMins} onChange={(e) => setDefaultPrepMins(e.target.value)} />
+              <Input type="number" min={1} max={180} value={defaultPrepMins} onChange={(e) => setDefaultPrepMins(e.target.value)} />
+            </label>
+            <label className="text-[11px] font-semibold text-slate-600 space-y-1">
+              <span>Peak Buffer (mins)</span>
+              <Input type="number" min={0} max={60} value={peakBufferMins} onChange={(e) => setPeakBufferMins(e.target.value)} />
+            </label>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <label className="text-[11px] font-semibold text-slate-600 space-y-1">
+              <span>Crowd Moderate</span>
+              <Input type="number" min={1} value={crowdMod} onChange={(e) => setCrowdMod(e.target.value)} />
+            </label>
+            <label className="text-[11px] font-semibold text-slate-600 space-y-1">
+              <span>Crowd High</span>
+              <Input type="number" min={2} value={crowdHigh} onChange={(e) => setCrowdHigh(e.target.value)} />
+            </label>
+            <label className="text-[11px] font-semibold text-slate-600 space-y-1">
+              <span>Crowd Very High</span>
+              <Input type="number" min={3} value={crowdVeryHigh} onChange={(e) => setCrowdVeryHigh(e.target.value)} />
             </label>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -447,9 +491,14 @@ export const QueueTab: React.FC<{ activeCanteenId: string; queueDash: any; refet
                 try {
                   await api.patch(`/queue/canteens/${activeCanteenId}/controls`, {
                     max_concurrent_orders: Number(maxConcurrent),
+                    orders_per_slot_capacity: Number(ordersPerSlotCap),
                     default_prep_time_minutes: Number(defaultPrepMins),
+                    peak_hour_buffer_minutes: Number(peakBufferMins),
+                    crowd_moderate_threshold: Number(crowdMod),
+                    crowd_high_threshold: Number(crowdHigh),
+                    crowd_very_high_threshold: Number(crowdVeryHigh),
                   });
-                  pushToast("Queue controls updated", "success");
+                  pushToast("Queue & rush-hour throttling settings updated", "success");
                   refetchQueue();
                 } catch (err) {
                   pushToast(getApiError(err), "error");

@@ -70,4 +70,14 @@ export const profileApi = {
         }`
       )
     ).data,
+
+  downloadOrderInvoicePdfBlob: async (orderIdOrInvoiceId: string, guestToken?: string) =>
+    (
+      await mobileApi.get(
+        `/invoices/${encodeURIComponent(orderIdOrInvoiceId)}/pdf${
+          guestToken ? `?guest_access_token=${encodeURIComponent(guestToken)}` : ""
+        }`,
+        { responseType: "blob" }
+      )
+    ).data,
 };

@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     Time,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -140,7 +141,7 @@ class Order(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     preparing_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     ready_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
-    is_delayed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_delayed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     delayed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     warning_10_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     warning_5_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))

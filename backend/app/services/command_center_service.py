@@ -2,7 +2,7 @@ import csv
 import io
 import re
 import statistics
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 from uuid import UUID, uuid4
@@ -12,8 +12,9 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
 from app.core.cache import NS_COMMAND_CENTER, cache_manager, invalidate_command_center
+from app.core.logging import scrub_sensitive_data
 from app.core.permissions import ROLE_CANTEEN_MANAGER, ROLE_COLLEGE_ADMIN, ROLE_SUPER_ADMIN
-from app.core.time_utils import today_college
+from app.core.time_utils import get_college_tz, now_college, today_college
 from app.models.auth import StaffProfile, User
 from app.models.campus_ops import (
     OperationalIncident,
@@ -22,14 +23,14 @@ from app.models.campus_ops import (
     SeatingZone,
 )
 from app.models.college import Canteen, Counter, Kitchen, KitchenStation
-from app.models.engagement import NotificationDelivery
+from app.models.engagement import NotificationDelivery, Review
 from app.models.enterprise import AIAssistantAuditLog, EquipmentTemperatureLog, FoodSafetyIncident
-from app.models.inventory import InventoryItem, StockMovement
+from app.models.inventory import InventoryItem, StockMovement, WastageRecord
 from app.models.menu import FoodItem, Ingredient
 from app.models.order import Order, OrderItem
 from app.models.payment import Payment, PaymentReconciliation, QRVerificationEvent, ReceiptPrintJob
 from app.models.staff import StaffAttendance, StaffShift
-from app.models.system import SecurityAlert
+from app.models.system import DailySalesSummary, SecurityAlert
 from app.services import campus_intelligence_service, notification_service, queue_service
 from app.services.audit_service import record_audit_log
 
@@ -59,6 +60,9 @@ VALID_INCIDENT_CATEGORIES = {
     "notification_failure",
     "seating_congestion",
     "automation_failure",
+    "system_outage",
+    "security_alert",
+    "food_safety",
 }
 
 VALID_RCA_DOMAINS = {
@@ -194,7 +198,7 @@ def get_unified_operational_intelligence(db: Session, *, canteen_id: Optional[UU
     open_ops_inc = int(
         db.scalar(
             select(func.count(OperationalIncident.id)).where(
-                OperationalIncident.status.in_(("open", "investigating")),
+                OperationalIncident.status.in_(("open", "acknowledged", "investigating")),
                 *([OperationalIncident.canteen_id == canteen_id] if canteen_id else []),
             )
         )
@@ -340,6 +344,7 @@ def create_operational_incident(
 
     now = datetime.now(timezone.utc)
     code = f"OPI-{now.strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:4].upper()}"
+    safe_evidence = scrub_sensitive_data(evidence or {}) if evidence else {}
     inc = OperationalIncident(
         incident_code=code,
         canteen_id=canteen_id,
@@ -348,7 +353,7 @@ def create_operational_incident(
         status="open",
         title=title.strip()[:200],
         description=description.strip(),
-        evidence_json=evidence or {},
+        evidence_json=safe_evidence,
         related_entity_type=related_entity_type,
         related_entity_id=related_entity_id,
         reported_by_user_id=actor_user_id,
@@ -380,6 +385,70 @@ def create_operational_incident(
     return _serialize_incident(inc)
 
 
+def record_auto_incident(
+    db: Session,
+    *,
+    canteen_id: Optional[UUID],
+    category: str,
+    severity: str,
+    title: str,
+    description: str,
+    evidence: Optional[dict[str, Any]] = None,
+    related_entity_type: Optional[str] = None,
+    related_entity_id: Optional[str] = None,
+    dedupe_minutes: int = 60,
+) -> Optional[OperationalIncident]:
+    """
+    Idempotent system-triggered operational incident hook.
+    Runs inside a nested savepoint without committing the caller's transaction,
+    and deduplicates open/acknowledged/investigating incidents within `dedupe_minutes`.
+    """
+    cat = category.strip().lower()
+    if cat not in VALID_INCIDENT_CATEGORIES:
+        return None
+    sev = severity.strip().lower()
+    if sev not in ("low", "medium", "high", "critical"):
+        sev = "medium"
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=max(5, dedupe_minutes))
+    try:
+        with db.begin_nested():
+            dup_stmt = select(OperationalIncident).where(
+                OperationalIncident.category == cat,
+                OperationalIncident.status.in_(("open", "acknowledged", "investigating")),
+                OperationalIncident.created_at >= cutoff,
+            )
+            if related_entity_id:
+                dup_stmt = dup_stmt.where(OperationalIncident.related_entity_id == str(related_entity_id)[:64])
+            elif canteen_id:
+                dup_stmt = dup_stmt.where(OperationalIncident.canteen_id == canteen_id)
+            else:
+                dup_stmt = dup_stmt.where(OperationalIncident.title == title.strip()[:200])
+            existing = db.scalar(dup_stmt.limit(1))
+            if existing:
+                return existing
+
+            code = f"OPI-{now.strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:4].upper()}"
+            safe_evidence = scrub_sensitive_data(evidence or {}) if evidence else {}
+            inc = OperationalIncident(
+                incident_code=code,
+                canteen_id=canteen_id,
+                category=cat,
+                severity=sev,
+                status="open",
+                title=title.strip()[:200],
+                description=description.strip(),
+                evidence_json=safe_evidence,
+                related_entity_type=related_entity_type,
+                related_entity_id=str(related_entity_id)[:64] if related_entity_id else None,
+            )
+            db.add(inc)
+            db.flush()
+            return inc
+    except Exception:
+        return None
+
+
 def _serialize_incident(inc: OperationalIncident) -> dict[str, Any]:
     return {
         "id": str(inc.id),
@@ -393,6 +462,9 @@ def _serialize_incident(inc: OperationalIncident) -> dict[str, Any]:
         "evidence": inc.evidence_json or {},
         "related_entity_type": inc.related_entity_type,
         "related_entity_id": inc.related_entity_id,
+        "assigned_to_user_id": str(inc.assigned_to_user_id) if inc.assigned_to_user_id else None,
+        "acknowledged_at": inc.acknowledged_at.isoformat() if inc.acknowledged_at else None,
+        "acknowledged_by_user_id": str(inc.acknowledged_by_user_id) if inc.acknowledged_by_user_id else None,
         "resolution_notes": inc.resolution_notes,
         "resolved_at": inc.resolved_at.isoformat() if inc.resolved_at else None,
         "created_at": inc.created_at.isoformat() if inc.created_at else None,
@@ -429,6 +501,7 @@ def update_operational_incident(
     *,
     status: Optional[str] = None,
     resolution_notes: Optional[str] = None,
+    assigned_to_user_id: Optional[UUID] = None,
     actor_user_id: UUID,
 ) -> dict[str, Any]:
     inc = db.scalar(select(OperationalIncident).where(OperationalIncident.id == incident_id).with_for_update())
@@ -436,17 +509,23 @@ def update_operational_incident(
         raise HTTPException(status_code=404, detail="Operational incident not found")
     if resolution_notes is not None:
         inc.resolution_notes = resolution_notes.strip()
+    if assigned_to_user_id is not None:
+        inc.assigned_to_user_id = assigned_to_user_id
     if status is not None:
         st = status.strip().lower()
-        if st not in ("open", "investigating", "mitigated", "resolved", "closed"):
+        if st not in ("open", "acknowledged", "investigating", "mitigated", "resolved", "closed"):
             raise HTTPException(status_code=400, detail="Invalid incident status")
         if inc.status == "closed" and st != "closed":
             raise HTTPException(status_code=409, detail="Closed incidents cannot be reopened")
         if st in ("resolved", "closed") and not inc.resolution_notes:
             raise HTTPException(status_code=400, detail="resolution_notes is required to resolve or close an incident")
         inc.status = st
+        now_utc = datetime.now(timezone.utc)
+        if st in ("acknowledged", "investigating") and inc.acknowledged_at is None:
+            inc.acknowledged_at = now_utc
+            inc.acknowledged_by_user_id = actor_user_id
         if st in ("resolved", "closed"):
-            inc.resolved_at = datetime.now(timezone.utc)
+            inc.resolved_at = now_utc
     record_audit_log(
         db,
         action="command_center.incident_updated",
@@ -1478,25 +1557,34 @@ def generate_operational_report(
     canteen_id: Optional[UUID] = None,
     actor_user_id: Optional[UUID] = None,
     generation_source: str = "manual",
+    target_date: Optional[date] = None,
 ) -> dict[str, Any]:
     pt = period_type.strip().lower()
     if pt not in ("daily", "weekly", "monthly"):
         raise HTTPException(status_code=400, detail="period_type must be daily, weekly, or monthly")
-    today_d = today_college()
+    tz = get_college_tz()
+    today_d = target_date or today_college()
     delta = 0 if pt == "daily" else (6 if pt == "weekly" else 29)
     start_d = today_d - timedelta(days=delta)
-    start_dt = datetime.combine(start_d, datetime.min.time(), tzinfo=timezone.utc)
-    end_dt = datetime.combine(today_d + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
+    start_dt = datetime.combine(start_d, time.min, tzinfo=tz).astimezone(timezone.utc)
+    end_dt = datetime.combine(today_d + timedelta(days=1), time.min, tzinfo=tz).astimezone(timezone.utc)
 
     q = select(Order).where(Order.created_at >= start_dt, Order.created_at < end_dt)
     if canteen_id:
         q = q.where(Order.canteen_id == canteen_id)
     orders = list(db.scalars(q).all())
 
+    non_sale_statuses = {"CREATED", "PAYMENT_PENDING", "PAYMENT_FAILED", "CANCELLED", "REJECTED"}
     total_orders = len(orders)
     completed_orders = sum(1 for o in orders if o.status == "COMPLETED")
     cancelled_orders = sum(1 for o in orders if o.status in ("CANCELLED", "REJECTED"))
-    delayed_orders = sum(1 for o in orders if int(o.delayed_minutes or 0) > 0)
+    failed_orders = sum(1 for o in orders if o.status == "PAYMENT_FAILED")
+    delayed_orders = sum(1 for o in orders if int(o.delayed_minutes or 0) > 0 or bool(o.is_delayed))
+    uncollected_ready_orders = sum(1 for o in orders if o.status == "READY")
+    valid_paid_orders = [o for o in orders if o.payment_status == "CONFIRMED" and o.status not in non_sale_statuses]
+    actual_completed_sales = sum((Decimal(str(o.total_amount)) for o in valid_paid_orders), Decimal("0.00")).quantize(
+        Decimal("0.01")
+    )
 
     prep_durations: list[float] = []
     for o in orders:
@@ -1507,12 +1595,38 @@ def generate_operational_report(
     avg_prep = round(sum(prep_durations) / len(prep_durations), 2) if prep_durations else None
     median_prep = round(statistics.median(prep_durations), 2) if prep_durations else None
 
+    # Item-wise sales summary from verified paid orders only
+    valid_order_ids = [o.id for o in valid_paid_orders]
+    item_wise_sales: list[dict[str, Any]] = []
+    if valid_order_ids:
+        item_rows = db.execute(
+            select(
+                OrderItem.item_name,
+                func.coalesce(func.sum(OrderItem.quantity), 0),
+                func.coalesce(func.sum(OrderItem.line_total), 0),
+            )
+            .where(OrderItem.order_id.in_(valid_order_ids))
+            .group_by(OrderItem.item_name)
+            .order_by(func.coalesce(func.sum(OrderItem.line_total), 0).desc())
+            .limit(50)
+        ).all()
+        item_wise_sales = [
+            {
+                "item_name": str(name),
+                "quantity_sold": int(qty or 0),
+                "revenue_inr": str(Decimal(str(rev or 0)).quantize(Decimal("0.01"))),
+            }
+            for name, qty, rev in item_rows
+        ]
+
     canteens = list(db.scalars(select(Canteen).where(Canteen.is_active.is_(True)).order_by(Canteen.code.asc())).all())
     counter_breakdown = []
     for idx, c in enumerate(canteens, start=1):
         if canteen_id and c.id != canteen_id:
             continue
         c_ords = [o for o in orders if o.canteen_id == c.id]
+        c_paid = [o for o in c_ords if o.payment_status == "CONFIRMED" and o.status not in non_sale_statuses]
+        c_rev = sum((Decimal(str(o.total_amount)) for o in c_paid), Decimal("0.00")).quantize(Decimal("0.01"))
         counter_breakdown.append(
             {
                 "counter_slot": f"Counter {idx}",
@@ -1521,7 +1635,32 @@ def generate_operational_report(
                 "total_orders": len(c_ords),
                 "completed_orders": sum(1 for o in c_ords if o.status == "COMPLETED"),
                 "cancelled_orders": sum(1 for o in c_ords if o.status in ("CANCELLED", "REJECTED")),
-                "delayed_orders": sum(1 for o in c_ords if int(o.delayed_minutes or 0) > 0),
+                "delayed_orders": sum(1 for o in c_ords if int(o.delayed_minutes or 0) > 0 or bool(o.is_delayed)),
+                "uncollected_ready_orders": sum(1 for o in c_ords if o.status == "READY"),
+                "verified_sales_inr": str(c_rev),
+            }
+        )
+
+    # Physical counter breakdown (Counter 1 & Counter 2 within canteen(s))
+    cnt_stmt = select(Counter).where(Counter.is_active.is_(True)).order_by(Counter.code.asc())
+    if canteen_id:
+        cnt_stmt = cnt_stmt.where(Counter.canteen_id == canteen_id)
+    phys_counters = list(db.scalars(cnt_stmt).all())
+    physical_counter_performance = []
+    for cnt in phys_counters:
+        cnt_ords = [o for o in orders if o.counter_id == cnt.id]
+        cnt_paid = [o for o in cnt_ords if o.payment_status == "CONFIRMED" and o.status not in non_sale_statuses]
+        physical_counter_performance.append(
+            {
+                "counter_id": str(cnt.id),
+                "counter_code": cnt.code,
+                "counter_name": cnt.name,
+                "total_orders": len(cnt_ords),
+                "completed_orders": sum(1 for o in cnt_ords if o.status == "COMPLETED"),
+                "uncollected_ready": sum(1 for o in cnt_ords if o.status == "READY"),
+                "verified_sales_inr": str(
+                    sum((Decimal(str(o.total_amount)) for o in cnt_paid), Decimal("0.00")).quantize(Decimal("0.01"))
+                ),
             }
         )
 
@@ -1530,6 +1669,47 @@ def generate_operational_report(
         inv_q = inv_q.where(InventoryItem.canteen_id == canteen_id)
     inv_rows = list(db.scalars(inv_q).all())
     low_stock_alerts = sum(1 for i in inv_rows if i.current_quantity <= i.reorder_level)
+    out_of_stock_items_cnt = sum(1 for i in inv_rows if i.current_quantity <= 0)
+
+    # Ingredient consumption in window
+    mov_stmt = (
+        select(
+            Ingredient.name,
+            InventoryItem.unit,
+            func.coalesce(func.sum(func.abs(StockMovement.quantity_delta)), 0),
+        )
+        .join(InventoryItem, InventoryItem.id == StockMovement.inventory_item_id)
+        .join(Ingredient, Ingredient.id == InventoryItem.ingredient_id)
+        .where(
+            StockMovement.created_at >= start_dt,
+            StockMovement.created_at < end_dt,
+            StockMovement.movement_type.in_(("order_deduct", "order_deduction", "production_use")),
+        )
+        .group_by(Ingredient.name, InventoryItem.unit)
+        .order_by(func.coalesce(func.sum(func.abs(StockMovement.quantity_delta)), 0).desc())
+        .limit(25)
+    )
+    if canteen_id:
+        mov_stmt = mov_stmt.where(InventoryItem.canteen_id == canteen_id)
+    ingredient_consumption = [
+        {"ingredient_name": str(n), "unit": str(u), "consumed_quantity": str(Decimal(str(q_val or 0)).quantize(Decimal("0.001")))}
+        for n, u, q_val in db.execute(mov_stmt).all()
+    ]
+
+    # Food & ingredient waste summary in window
+    waste_stmt = select(
+        func.count(WastageRecord.id),
+        func.coalesce(func.sum(WastageRecord.quantity), 0),
+        func.coalesce(func.sum(WastageRecord.estimated_loss), 0),
+    ).where(WastageRecord.created_at >= start_dt, WastageRecord.created_at < end_dt)
+    if canteen_id:
+        waste_stmt = waste_stmt.where(WastageRecord.canteen_id == canteen_id)
+    w_cnt, w_qty, w_cost = db.execute(waste_stmt).one()
+    waste_summary = {
+        "records_count": int(w_cnt or 0),
+        "total_wasted_quantity": str(Decimal(str(w_qty or 0)).quantize(Decimal("0.001"))),
+        "estimated_cost_inr": str(Decimal(str(w_cost or 0)).quantize(Decimal("0.01"))),
+    }
 
     food_q = select(FoodItem).where(FoodItem.is_active.is_(True))
     if canteen_id:
@@ -1541,18 +1721,61 @@ def generate_operational_report(
     if canteen_id:
         pay_q = pay_q.where(Order.canteen_id == canteen_id)
     pays = list(db.scalars(pay_q).all())
+
+    rec_stmt = select(
+        PaymentReconciliation.status,
+        func.count(PaymentReconciliation.id),
+    ).join(Order, Order.id == PaymentReconciliation.order_id).where(
+        PaymentReconciliation.created_at >= start_dt,
+        PaymentReconciliation.created_at < end_dt,
+    )
+    if canteen_id:
+        rec_stmt = rec_stmt.where(Order.canteen_id == canteen_id)
+    rec_counts = {str(st): int(cnt or 0) for st, cnt in db.execute(rec_stmt.group_by(PaymentReconciliation.status)).all()}
+    rec_discrepancies = sum(v for k, v in rec_counts.items() if k in ("discrepancy", "mismatch", "open", "pending_review"))
+
     pay_summary = {
         "gateway": "razorpay",
         "confirmed_count": sum(1 for p in pays if p.status == "CONFIRMED"),
         "pending_count": sum(1 for p in pays if p.status == "PENDING"),
         "failed_count": sum(1 for p in pays if p.status == "FAILED"),
-        "verified_revenue_inr": str(sum((Decimal(str(p.amount)) for p in pays if p.status == "CONFIRMED"), Decimal("0.00"))),
+        "verified_revenue_inr": str(actual_completed_sales),
+        "reconciliation_matched": rec_counts.get("matched", 0),
+        "reconciliation_discrepancies": rec_discrepancies,
+        "reconciliation_status": "attention_required" if rec_discrepancies > 0 else "clean",
         "app_refunds_count": 0,
         "refund_policy": "No in-app refunds (college finance policy).",
     }
 
+    # Printer failures & customer feedback rating in window
+    pr_stmt = select(func.count(ReceiptPrintJob.id)).where(
+        ReceiptPrintJob.status == "failed",
+        ReceiptPrintJob.created_at >= start_dt,
+        ReceiptPrintJob.created_at < end_dt,
+    )
+    if canteen_id:
+        pr_stmt = pr_stmt.where(ReceiptPrintJob.canteen_id == canteen_id)
+    printer_failures_count = int(db.scalar(pr_stmt) or 0)
+
+    rev_stmt = select(func.count(Review.id), func.avg(Review.rating)).where(
+        Review.created_at >= start_dt,
+        Review.created_at < end_dt,
+    )
+    if canteen_id:
+        rev_stmt = rev_stmt.where(Review.canteen_id == canteen_id)
+    fb_cnt, fb_avg = db.execute(rev_stmt).one()
+    feedback_summary = {
+        "total_reviews": int(fb_cnt or 0),
+        "average_rating": round(float(fb_avg), 2) if fb_avg is not None else None,
+    }
+
     unresolved_ops = int(
-        db.scalar(select(func.count(OperationalIncident.id)).where(OperationalIncident.status.in_(("open", "investigating")))) or 0
+        db.scalar(
+            select(func.count(OperationalIncident.id)).where(
+                OperationalIncident.status.in_(("open", "acknowledged", "investigating"))
+            )
+        )
+        or 0
     )
     unresolved_fs = int(
         db.scalar(select(func.count(FoodSafetyIncident.id)).where(FoodSafetyIncident.status.in_(("open", "investigating")))) or 0
@@ -1561,10 +1784,16 @@ def generate_operational_report(
     recs: list[str] = []
     if delayed_orders > 0:
         recs.append(f"Investigate {delayed_orders} delayed order(s) recorded during this {pt} period.")
+    if uncollected_ready_orders > 0:
+        recs.append(f"Follow up on {uncollected_ready_orders} READY order(s) still uncollected at closing.")
     if low_stock_alerts > 0:
-        recs.append(f"Review {low_stock_alerts} low-stock ingredient(s) and approve pending draft POs if needed.")
-    if pay_summary["failed_count"] > 0:
-        recs.append(f"Audit {pay_summary['failed_count']} failed Razorpay payment attempt(s) in Reconciliation.")
+        recs.append(f"Review {low_stock_alerts} low-stock ingredient(s) ({out_of_stock_items_cnt} out of stock) and replenish before tomorrow.")
+    if pay_summary["failed_count"] > 0 or rec_discrepancies > 0:
+        recs.append(
+            f"Audit {pay_summary['failed_count']} failed Razorpay attempt(s) and {rec_discrepancies} reconciliation discrepancy(ies)."
+        )
+    if printer_failures_count > 0:
+        recs.append(f"Inspect kitchen/counter printer connectivity ({printer_failures_count} failed print job(s)).")
     if unresolved_ops + unresolved_fs > 0:
         recs.append(f"Resolve {unresolved_ops} open operational and {unresolved_fs} open food-safety incident(s).")
     if not recs:
@@ -1574,21 +1803,35 @@ def generate_operational_report(
         "period_type": pt,
         "period_start": start_d.isoformat(),
         "period_end": today_d.isoformat(),
+        "timezone": "Asia/Kolkata",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "data_integrity": "verified_database_records_only",
         "orders": {
             "total": total_orders,
             "completed": completed_orders,
             "cancelled_or_rejected": cancelled_orders,
+            "failed": failed_orders,
             "delayed": delayed_orders,
+            "uncollected_ready": uncollected_ready_orders,
+            "actual_completed_sales_inr": str(actual_completed_sales),
             "recorded_prep_samples": len(prep_durations),
             "avg_actual_prep_minutes": avg_prep,
             "median_actual_prep_minutes": median_prep,
         },
+        "item_wise_sales": item_wise_sales,
         "counter_activity": counter_breakdown,
-        "inventory_alerts": {"low_stock_count": low_stock_alerts, "total_tracked": len(inv_rows)},
+        "physical_counter_performance": physical_counter_performance,
+        "inventory_alerts": {
+            "low_stock_count": low_stock_alerts,
+            "out_of_stock_count": out_of_stock_items_cnt,
+            "total_tracked": len(inv_rows),
+        },
+        "ingredient_consumption": ingredient_consumption,
+        "waste_summary": waste_summary,
         "menu_availability": {"available_now": avail_foods, "unavailable_now": len(foods) - avail_foods, "total_active": len(foods)},
         "payments_and_refunds": pay_summary,
+        "printer_failures_count": printer_failures_count,
+        "customer_feedback": feedback_summary,
         "unresolved_incidents": {"operational": unresolved_ops, "food_safety": unresolved_fs},
         "recommendations": recs,
     }
@@ -1603,17 +1846,102 @@ def generate_operational_report(
         generation_source=generation_source,
     )
     db.add(rec)
+
+    # For daily closing reports, persist authoritative DailySalesSummary rows per canteen
+    if pt == "daily":
+        target_canteens = [c for c in canteens if not canteen_id or c.id == canteen_id]
+        for c in target_canteens:
+            c_ords = [o for o in orders if o.canteen_id == c.id]
+            c_valid = [o for o in c_ords if o.payment_status == "CONFIRMED" and o.status not in non_sale_statuses]
+            c_net = sum((Decimal(str(o.total_amount)) for o in c_valid), Decimal("0.00")).quantize(Decimal("0.01"))
+            c_gross = sum((Decimal(str(o.subtotal_amount)) for o in c_valid), Decimal("0.00")).quantize(Decimal("0.01"))
+            existing_sum = db.scalar(
+                select(DailySalesSummary).where(
+                    DailySalesSummary.canteen_id == c.id,
+                    DailySalesSummary.summary_date == today_d,
+                )
+            )
+            c_breakdown = {
+                "failed_orders": sum(1 for o in c_ords if o.status == "PAYMENT_FAILED"),
+                "delayed_orders": sum(1 for o in c_ords if int(o.delayed_minutes or 0) > 0 or bool(o.is_delayed)),
+                "uncollected_ready": sum(1 for o in c_ords if o.status == "READY"),
+                "report_generated_at": payload["generated_at"],
+            }
+            if existing_sum:
+                existing_sum.total_orders = len(c_valid)
+                existing_sum.completed_orders = sum(1 for o in c_ords if o.status == "COMPLETED")
+                existing_sum.cancelled_orders = sum(1 for o in c_ords if o.status in ("CANCELLED", "REJECTED"))
+                existing_sum.gross_sales = c_gross
+                existing_sum.tax_collected = Decimal("0.00")
+                existing_sum.discount_total = Decimal("0.00")
+                existing_sum.net_sales = c_net
+                existing_sum.breakdown_json = c_breakdown
+            else:
+                db.add(
+                    DailySalesSummary(
+                        canteen_id=c.id,
+                        summary_date=today_d,
+                        total_orders=len(c_valid),
+                        completed_orders=sum(1 for o in c_ords if o.status == "COMPLETED"),
+                        cancelled_orders=sum(1 for o in c_ords if o.status in ("CANCELLED", "REJECTED")),
+                        gross_sales=c_gross,
+                        tax_collected=Decimal("0.00"),
+                        discount_total=Decimal("0.00"),
+                        net_sales=c_net,
+                        breakdown_json=c_breakdown,
+                    )
+                )
+
     record_audit_log(
         db,
         action="command_center.report_generated",
         entity_type="operational_report",
         entity_id=f"{pt}:{start_d.isoformat()}",
         actor_user_id=actor_user_id,
-        details={"period_type": pt, "total_orders": total_orders},
+        details={"period_type": pt, "total_orders": total_orders, "actual_completed_sales_inr": str(actual_completed_sales)},
     )
     db.commit()
     db.refresh(rec)
     return {"id": str(rec.id), "generation_source": rec.generation_source, **payload}
+
+
+def ensure_daily_closing_report_if_due(
+    db: Session,
+    *,
+    force: bool = False,
+    closing_hour_ist: int = 21,
+) -> dict[str, Any]:
+    """
+    Idempotent daily closing summary generator.
+    Runs automatically once per college day at/after closing_hour_ist (default 21:00 IST),
+    or immediately when `force=True`.
+    """
+    local_now = now_college()
+    target_d = local_now.date()
+    if not force and local_now.hour < closing_hour_ist:
+        return {"ran": False, "reason": f"before_closing_hour_{closing_hour_ist:02d}_00_ist", "target_date": target_d.isoformat()}
+
+    existing = db.scalar(
+        select(OperationalReportRecord).where(
+            OperationalReportRecord.canteen_id.is_(None),
+            OperationalReportRecord.period_type == "daily",
+            OperationalReportRecord.period_start == target_d,
+            OperationalReportRecord.period_end == target_d,
+            OperationalReportRecord.generation_source == "scheduled_daily_closing",
+        )
+    )
+    if existing and not force:
+        return {"ran": False, "reason": "already_generated_for_date", "report_id": str(existing.id), "target_date": target_d.isoformat()}
+
+    rep = generate_operational_report(
+        db,
+        period_type="daily",
+        canteen_id=None,
+        actor_user_id=None,
+        generation_source="scheduled_daily_closing",
+        target_date=target_d,
+    )
+    return {"ran": True, "report_id": rep["id"], "target_date": target_d.isoformat()}
 
 
 def list_operational_reports(db: Session, *, limit: int = 30, offset: int = 0) -> list[dict[str, Any]]:

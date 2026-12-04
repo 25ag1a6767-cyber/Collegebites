@@ -10,6 +10,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy import event as sa_event
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.cache import invalidate_menu, invalidate_reports
@@ -259,6 +260,29 @@ def _trigger_low_stock_alert_if_needed(
         )
     except ImportError:
         pass
+    try:
+        from app.services.command_center_service import record_auto_incident
+
+        is_out = inv.current_quantity <= Decimal("0.000")
+        record_auto_incident(
+            db,
+            canteen_id=canteen_id,
+            category="stock_shortage",
+            severity="high" if is_out else "medium",
+            title=f"{'Out of stock' if is_out else 'Low stock'}: {ingredient_name}",
+            description=f"{ingredient_name} is at {inv.current_quantity} {inv.unit} (reorder threshold {inv.reorder_level} {inv.unit}).",
+            evidence={
+                "inventory_item_id": str(inv.id),
+                "current_quantity": str(inv.current_quantity),
+                "reorder_level": str(inv.reorder_level),
+                "blocked_foods": blocked_names,
+            },
+            related_entity_type="inventory_item",
+            related_entity_id=str(inv.id),
+            dedupe_minutes=240,
+        )
+    except Exception:
+        pass
 
 
 def refresh_food_item_ingredient_sufficiency(
@@ -329,6 +353,21 @@ def refresh_food_item_ingredient_sufficiency(
                         "is_available": False,
                     }
                 )
+                try:
+                    from app.models.campus_ops import MenuAvailabilityEvent
+
+                    db.add(
+                        MenuAvailabilityEvent(
+                            canteen_id=canteen_id,
+                            food_item_id=food.id,
+                            previous_available=bool(food.is_available),
+                            new_available=False,
+                            reason_type="stock_auto",
+                            reason_detail=f"Automatic menu pause: insufficient recipe stock for {food.name}",
+                        )
+                    )
+                except Exception:
+                    pass
             food.insufficient_ingredients = True
             food.is_available = False
             food.pending_restore_approval = False
@@ -465,23 +504,30 @@ def deduct_inventory_for_order(db: Session, order: Order, actor_user_id: Optiona
             needed = needed_map.get(inv.ingredient_id, Decimal("0.000"))
             if needed <= Decimal("0.000"):
                 continue
-            inv.current_quantity = max(Decimal("0.000"), inv.current_quantity - needed)
-            inv.reserved_quantity = max(Decimal("0.000"), inv.reserved_quantity - needed)
-
-            consumed = _consume_batches(db, inv.id, needed, exclude_expired=True)
-            db.add(
-                StockMovement(
-                    inventory_item_id=inv.id,
-                    batch_id=consumed[0][0] if consumed else None,
-                    movement_type="order_deduct",
-                    quantity_delta=-needed,
-                    balance_after=inv.current_quantity,
-                    reference_type="order",
-                    reference_id=str(order.id),
-                    created_by_user_id=actor_user_id,
-                    notes=f"Deducted for order {order.order_number}",
-                )
-            )
+            new_qty = max(Decimal("0.000"), inv.current_quantity - needed)
+            new_res = max(Decimal("0.000"), inv.reserved_quantity - needed)
+            try:
+                with db.begin_nested():
+                    consumed = _consume_batches(db, inv.id, needed, exclude_expired=True)
+                    inv.current_quantity = new_qty
+                    inv.reserved_quantity = new_res
+                    db.add(
+                        StockMovement(
+                            inventory_item_id=inv.id,
+                            batch_id=consumed[0][0] if consumed else None,
+                            movement_type="order_deduct",
+                            quantity_delta=-needed,
+                            balance_after=inv.current_quantity,
+                            reference_type="order",
+                            reference_id=str(order.id),
+                            created_by_user_id=actor_user_id,
+                            notes=f"Deducted for order {order.order_number}",
+                        )
+                    )
+                    db.flush()
+            except IntegrityError:
+                # Concurrent duplicate deduction blocked by uq_stock_movement_order_deduct
+                continue
             if consumed:
                 try:
                     from app.models.enterprise import TraceabilityRecord

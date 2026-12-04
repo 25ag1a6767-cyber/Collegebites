@@ -33,7 +33,7 @@ from app.models.payment import OrderQRCode, Payment, PaymentTransaction, PickupT
 from app.models.promotion import Coupon, CouponRedemption, LoyaltyAccount, LoyaltyTransaction
 from app.schemas.order import CheckoutItemDirectIn, CheckoutRequest, OrderItemOut, OrderOut, PickupSlotOut
 from app.services.audit_service import record_audit_log
-from app.services.cart_service import evaluate_coupon_discount, get_active_cart
+from app.services.cart_service import _validate_food_customizations, add_item_to_cart, calculate_cart_summary, evaluate_coupon_discount, get_active_cart
 from app.services.college_service import compute_canteen_live_status, get_college_config_snapshot, get_or_create_college_settings
 from app.services.menu_service import compute_schedule_availability_map
 from app.websockets import emit_order_event_sync
@@ -49,7 +49,7 @@ ALLOWED_STATUS_TRANSITIONS: dict[str, set[str]] = {
     "PREPARING": {"READY", "CANCELLED"},
     "READY": {"COMPLETED"},
     "COMPLETED": set(),
-    "PAYMENT_FAILED": set(),
+    "PAYMENT_FAILED": {"PAYMENT_PENDING", "PAYMENT_CONFIRMED"},
     "CANCELLED": set(),
     "REJECTED": set(),
 }
@@ -185,6 +185,45 @@ def release_expired_slot_reservations(db: Session) -> int:
         except ImportError:
             pass
         released += 1
+
+    # Also expire stale non-slot PAYMENT_PENDING Razorpay orders past configured timeout
+    timeout_minutes = max(5, int(getattr(settings, "PAYMENT_PENDING_TIMEOUT_MINUTES", 30) or 30))
+    stale_cutoff = now - timedelta(minutes=timeout_minutes)
+    stale_stmt = (
+        select(Order)
+        .where(
+            Order.status == "PAYMENT_PENDING",
+            Order.payment_status == "PENDING",
+            Order.pickup_slot_id.is_(None),
+            Order.created_at <= stale_cutoff,
+        )
+        .limit(50)
+    )
+    if db.bind and db.bind.dialect.name == "postgresql":
+        stale_stmt = stale_stmt.with_for_update(skip_locked=True)
+    stale_orders = db.scalars(stale_stmt).all()
+    for order in stale_orders:
+        if order.payment_status == "CONFIRMED" or order.status != "PAYMENT_PENDING":
+            continue
+        order.payment_status = "FAILED"
+        transition_order_status(
+            db,
+            order,
+            "PAYMENT_FAILED",
+            reason=f"Online payment window expired after {timeout_minutes} minutes",
+        )
+        pay = db.scalar(select(Payment).where(Payment.order_id == order.id, Payment.status == "PENDING"))
+        if pay:
+            pay.status = "FAILED"
+            pay.failure_reason = f"Payment timed out after {timeout_minutes} minutes"
+        rollback_unpaid_incentives(db, order)
+        try:
+            from app.services.inventory_service import release_inventory_reservation_for_order
+            release_inventory_reservation_for_order(db, order)
+        except ImportError:
+            pass
+        released += 1
+
     if released:
         db.commit()
     return released
@@ -688,6 +727,12 @@ def checkout_order(
             unit_price = _quantize(unit_price)
 
             addon_per_unit = Decimal("0.00")
+            _validate_food_customizations(
+                food,
+                spice_level=spec.spice_level,
+                sugar_level=spec.sugar_level,
+                removed_ingredients=spec.removed_ingredients,
+            )
             cust_dicts: list[dict] = []
             if spec.spice_level:
                 cust_dicts.append({"customization_type": "spice", "option_name": "Spice Level", "option_value": spec.spice_level, "quantity": 1, "unit_price": Decimal("0.00"), "total_price": Decimal("0.00")})
@@ -1123,3 +1168,86 @@ def lookup_guest_orders(
     order.guest_access_token_hash = tok_hash
     db.commit()
     return [serialize_order(db, order, raw_guest_token=raw_tok)]
+
+
+def reorder_previous_order(
+    db: Session,
+    *,
+    order_id: UUID,
+    user_id: UUID,
+) -> dict:
+    """
+    One-click reorder for authenticated customers.
+    Re-validates live menu availability, variants, add-ons, and exact server prices;
+    adds available items to the customer's active cart and reports any unavailable items skipped.
+    """
+    from app.schemas.order import AddonSelectionIn, CartItemAddIn
+
+    order = db.scalar(
+        select(Order)
+        .options(selectinload(Order.items).selectinload(OrderItem.customizations))
+        .where(Order.id == order_id)
+    )
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.is_guest or order.customer_id != user_id:
+        raise HTTPException(status_code=403, detail="Not authorized to reorder this order")
+
+    canteen = db.get(Canteen, order.canteen_id)
+    if not canteen or not canteen.is_active:
+        raise HTTPException(status_code=400, detail="Canteen for this previous order is currently inactive")
+    is_open, _, _, _ = compute_canteen_live_status(db, canteen)
+    if not is_open:
+        raise HTTPException(status_code=400, detail="Canteen is currently closed, paused, or on holiday")
+
+    added_count = 0
+    skipped_items: list[dict] = []
+    for oi in order.items:
+        if not oi.food_item_id:
+            skipped_items.append({"item_name": oi.item_name, "reason": "Item removed from menu"})
+            continue
+        spice_val: Optional[str] = None
+        sugar_val: Optional[str] = None
+        removed_vals: list[str] = []
+        addon_sels: list[AddonSelectionIn] = []
+        for cust in oi.customizations or []:
+            if cust.customization_type == "spice" and cust.option_value:
+                spice_val = cust.option_value
+            elif cust.customization_type == "sugar" and cust.option_value:
+                sugar_val = cust.option_value
+            elif cust.customization_type == "remove_ingredient" and cust.option_value:
+                removed_vals.append(cust.option_value)
+            elif cust.customization_type == "addon" and cust.addon_id:
+                addon_sels.append(AddonSelectionIn(addon_id=cust.addon_id, quantity=max(1, int(cust.quantity or 1))))
+        try:
+            add_item_to_cart(
+                db,
+                CartItemAddIn(
+                    canteen_id=order.canteen_id,
+                    food_item_id=oi.food_item_id,
+                    variant_id=oi.variant_id,
+                    quantity=max(1, int(oi.quantity or 1)),
+                    spice_level=spice_val,
+                    sugar_level=sugar_val,
+                    removed_ingredients=removed_vals,
+                    addons=addon_sels,
+                    special_instructions=oi.special_instructions,
+                ),
+                user_id=user_id,
+            )
+            added_count += 1
+        except HTTPException as exc:
+            skipped_items.append({"item_name": oi.item_name, "reason": str(exc.detail)})
+
+    cart_summary = calculate_cart_summary(db, order.canteen_id, user_id=user_id)
+    if added_count == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="None of the items from this previous order are currently available to reorder.",
+        )
+    return {
+        "canteen_id": str(order.canteen_id),
+        "added_count": added_count,
+        "skipped_items": skipped_items,
+        "cart": cart_summary.model_dump(mode="json"),
+    }

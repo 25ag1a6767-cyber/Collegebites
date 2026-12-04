@@ -1,70 +1,80 @@
 # CollegeBites — Production Deployment & Operations Guide
 
 ## 1. Architecture Summary
-CollegeBites runs as one shared system across:
-- **Customer Web & Staff Portals (`frontend/`)**: React 18 + Vite + TypeScript + Tailwind CSS (PWA with `manifest.webmanifest` and `sw.js`).
-- **Customer Mobile App (`mobile/`)**: Expo Router + React Native + TypeScript (Android, iOS, and Web export).
-- **Backend API & WebSockets (`backend/`)**: FastAPI + SQLAlchemy 2 + Alembic + PostgreSQL + Redis + Celery (deployed via Vercel Python Serverless Runtime in `vercel.json`).
+CollegeBites runs as one unified campus cafeteria ecosystem across:
+- **Customer Web, Staff & College Owner Portals (`frontend/`)**: React 18 + Vite + TypeScript + Tailwind CSS (PWA with `manifest.webmanifest` and `sw.js`).
+- **Android & iOS Mobile App (`mobile/`)**: Expo Router + React Native + TypeScript connecting to the exact same FastAPI backend, database, and business rules.
+- **Backend API, Realtime SSE/WS & Analytics (`backend/`)**: FastAPI + SQLAlchemy 2 + Alembic + Neon PostgreSQL + Redis + Celery (deployed natively on Vercel Services via `vercel.json`, or self-hosted via `docker-compose.prod.yml` / `render.yaml`).
+- **Thermal Print Agent (`print-agent/`)**: Local ESC/POS daemon polling signed kitchen KOT and counter receipt print jobs.
 
-## 2. Production Hosting Checklist (Razorpay Only + Live OTP)
+## 2. Supported Hosting Targets
+1. **Primary (Live Production): Vercel Services + Neon PostgreSQL + Upstash Redis** (`vercel.json`)
+   - Live Production URL: `https://collegebites-smart-campus.vercel.app/`
+   - Hourly scheduled maintenance (`POST /api/v1/admin/maintenance/run`) configured under `vercel.json` `schedules` (Asia/Kolkata).
+2. **Self-Hosted Campus Server / VPS: Docker Compose** (`docker-compose.prod.yml`)
+   - Includes PostgreSQL 16, Redis 7, multi-worker FastAPI backend, Celery worker, Celery Beat (daily closing at 22:30 IST + 15-min inventory alert scan), and Nginx SPA + WebSocket/SSE reverse proxy.
+3. **Alternative PaaS: Render** (`render.yaml`)
+   - Ready-to-deploy Blueprint for managed Python API + static web hosting.
 
-### Required Core Secrets
+## 3. Environment Variables & Credentials
+
+Use `.env.staging.example` for staging and `.env.production.example` for production. On `ENVIRONMENT=production`, backend startup **fails closed** if `SECRET_KEY`, `QR_SIGNING_SECRET`, or `CRON_SECRET` are missing, shorter than 32 characters, or set to dev defaults.
+
+### Core Required Secrets
 - `ENVIRONMENT=production`
-- `DATABASE_URL` / `DATABASE_URL_UNPOOLED` (PostgreSQL SSL connection string, e.g., Neon Postgres `-pooler` host)
-- `SECRET_KEY` (64+ random character JWT & OTP HMAC signing key)
-- `QR_SIGNING_SECRET` (64+ random character HMAC-SHA256 key for pickup QRs & guest access tokens)
+- `DATABASE_URL` (Neon pooled `-pooler` PostgreSQL connection string with `sslmode=require`)
+- `DATABASE_URL_UNPOOLED` (Neon direct non-pooler URL — automatically preferred by `backend/migrations/env.py` for PgBouncer-safe Alembic DDL)
+- `SECRET_KEY` (64+ random character JWT signing key)
+- `QR_SIGNING_SECRET` (64+ random character HMAC-SHA256 key for pickup QRs, kitchen ready QRs & guest tokens)
+- `CRON_SECRET` (32+ char secret authenticating `POST /api/v1/admin/maintenance/run`)
 - `PUBLIC_BASE_URL=https://collegebites-smart-campus.vercel.app`
 - `PUBLIC_FRONTEND_URL=https://collegebites-smart-campus.vercel.app`
 - `CORS_ORIGINS=https://collegebites-smart-campus.vercel.app`
-- `CRON_SECRET` (random 16+ char secret for scheduled maintenance `POST /api/v1/admin/maintenance/run`)
+- `REDIS_URL` (Upstash/managed Redis URL for shared cache, rate-limiting & Celery)
 
-### Razorpay Payment Gateway (Sole Online Gateway)
-Razorpay is the **only** supported online payment gateway (`503 Service Unavailable` returned cleanly if unconfigured in production):
-- **Server-Side Environment Variables (Backend / Vercel Serverless ONLY — NEVER expose secrets to frontend):**
-  - `RAZORPAY_KEY_ID` (`rzp_live_...` in production, or `rzp_test_...` in staging)
-  - `RAZORPAY_KEY_SECRET` (**strictly server-side secret**)
-  - `RAZORPAY_WEBHOOK_SECRET` (**strictly server-side webhook HMAC secret**)
-  - `RAZORPAY_TEST_MODE=false` in live production (`true` in sandbox)
-- **Optional Public Frontend Variable:**
-  - `VITE_RAZORPAY_KEY_ID` (public Key ID only; backend also returns `razorpay_key_id` on Razorpay order payloads and `GET /api/v1/payments/razorpay/config`)
-- **Razorpay Dashboard Webhook Registration:**
+### Razorpay Online Payment Gateway (Sole Gateway — Exact Menu Price, No Refunds)
+- **Backend / Serverless ONLY (NEVER expose secrets to frontend or mobile):**
+  - `RAZORPAY_KEY_ID` (`rzp_live_...` in production, `rzp_test_...` in staging)
+  - `RAZORPAY_KEY_SECRET` (server-side HMAC signature & capture verification secret)
+  - `RAZORPAY_WEBHOOK_SECRET` (required to activate signed Razorpay webhooks)
+  - `RAZORPAY_TEST_MODE=false` in production
+- **Razorpay Dashboard Webhook Setup:**
   - Endpoint: `POST https://collegebites-smart-campus.vercel.app/api/v1/payments/razorpay/webhook`
-  - Subscribed Events: `payment.captured`, `order.paid`, `payment.failed`
-  - Secret: Must match `RAZORPAY_WEBHOOK_SECRET`
+  - Events: `payment.captured`, `order.paid`, `payment.failed`
+  - Secret: matches `RAZORPAY_WEBHOOK_SECRET`
 
-### Live OTP Authentication & Transactional Delivery
-CollegeBites enforces **real OTP delivery only** (zero hardcoded/static OTPs, zero `dev_otp` browser responses, zero plaintext OTP logging):
-- `OTP_EXPIRY_SECONDS=300` (5-minute validity)
-- `OTP_RESEND_COOLDOWN_SECONDS=60` (60-second resend cooldown)
-- `OTP_MAX_ATTEMPTS=5` (invalidates code after 5 failed attempts)
-- `OTP_PROVIDER=smtp` (or `resend` / `sendgrid`; auto-detected when left blank)
-- `OTP_EMAIL_FROM=noreply@yourdomain.edu` (verified sender address)
-- `OTP_SMS_ENABLED=false` (keep `false` until SMS provider + Indian DLT template/entity registration are configured)
-- **Transactional Email Credentials (configure one):**
-  - **SMTP**: `SMTP_HOST`, `SMTP_PORT` (`587` STARTTLS or `465` SSL), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_SECURE`
-  - **Resend API**: `RESEND_API_KEY` + `OTP_EMAIL_FROM`
-  - **SendGrid API**: `SENDGRID_API_KEY` + `OTP_EMAIL_FROM`
-- **SMS OTP Credentials (only when `OTP_SMS_ENABLED=true`):**
-  - `SMS_PROVIDER=twilio` with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`, or `SMS_PROVIDER=webhook` with `SMS_WEBHOOK_URL`
+### Optional Activation Credentials (Gracefully Degraded When Absent)
+- **Encrypted Backups**: `BACKUP_ENCRYPTION_KEY` (dedicated Fernet/hex key; falls back to derived `SECRET_KEY` if unset)
+- **Transactional Email (Receipts, Password Reset Links & Alerts — Password-based Auth, No OTP)**:
+  - `RESEND_API_KEY` + `SMTP_FROM_EMAIL`, or `SENDGRID_API_KEY`, or `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD`
+- **Background Web Push Notifications**:
+  - `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`
+- **Optional SMS / WhatsApp Order Alerts**:
+  - `SMS_PROVIDER=twilio` with `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`
 
-### Redis & Mobile Build Configuration
-- **Redis**: Set `REDIS_URL` (or Vercel `KV_URL`/`UPSTASH_REDIS_URL`) for multi-instance cache/Celery coordination.
-- **Mobile (`mobile/`)**: Set `EXPO_PUBLIC_API_URL=https://collegebites-smart-campus.vercel.app/api/v1` before running `npx eas build --platform all`.
+### Mobile App Build (`mobile/`)
+- Configure `EXPO_PUBLIC_API_URL=https://collegebites-smart-campus.vercel.app/api/v1` and `EXPO_PUBLIC_WEB_URL=https://collegebites-smart-campus.vercel.app` (never embed Razorpay secrets).
 
-## 3. Safe Deployment Steps (Vercel + Neon Postgres)
+## 4. Safe Migration & Deployment Runbook
 
-1. **Pre-Deploy Database Backup & Migration**:
+1. **Database Backup & Linear Alembic Upgrade**:
    ```bash
-   pg_dump --format=custom --no-owner "$DATABASE_URL_UNPOOLED" -f backup_pre_rzp_otp.dump
+   pg_dump --format=custom --no-owner "$DATABASE_URL_UNPOOLED" -f backup_pre_deploy.dump
    cd backend
    alembic upgrade head
    ```
-   Migration head `f6a7b8c9d0e1` (`f6a7b8c9d0e1_razorpay_only_and_live_otp.py`, chaining off `e5f6a7b8c9d0`) drops deprecated `college_settings.stripe_enabled` (preserving 100% of historical payment/transaction/reconciliation rows), adds `receipt_print_jobs.job_type` (`customer_receipt` vs `kot`), and adds live OTP security columns (`user_id`, `channel`, `provider`, `ip_address`, `resend_available_at`, `consumed_at`, `invalidated_at`).
-2. **Frontend & Backend Verification**:
-   - `cd frontend && npm run typecheck && npm run test && npm run build`
-   - `cd mobile && npm run typecheck`
-   - `cd backend && pytest`
-3. **Deploy & Post-Deploy Smoke Checks**:
-   - Verify `GET /health` returns `200 OK`
-   - Verify `GET /api/v1/payments/razorpay/config` returns `configured: true` without exposing secrets
-   - Verify `GET /api/v1/auth/otp/capabilities` reports `email_otp_enabled: true` once SMTP/Resend/SendGrid is configured.
+   Current Alembic head: **`4c5d6e7f8a9b`** (`4c5d6e7f8a9b_master_ecosystem_upgrades.py`, chaining cleanly off `3b4c5d6e7f8a`):
+   - Adds DB-level partial unique index `uq_stock_movement_order_deduct` (prevents duplicate order inventory deductions under concurrent verification/webhooks).
+   - Deduplicates existing `notifications.dedup_key` rows and creates partial unique index `uq_notifications_dedup_key`.
+   - Adds `operational_incidents.acknowledged_at` and `acknowledged_by_user_id`.
+   - Upgrades `reviews` with nullable `food_item_id` (supporting overall order/service feedback), `category`, `sentiment`, `sentiment_score`, and `is_anonymous`.
+2. **Automated Verification Gates**:
+   - Backend: `cd backend && pytest` (against PostgreSQL)
+   - Frontend: `cd frontend && npm run typecheck && npm run test && npm run build`
+   - Mobile: `cd mobile && npm run typecheck`
+3. **Post-Deploy Production Smoke Checks**:
+   - `GET /health` → `200 OK`
+   - `GET /api/v1/board` → `200 OK` (PII-free Counter 1 & Counter 2 live pickup display)
+   - `GET /api/v1/payments/razorpay/config` → `200 OK` without exposing secrets
+   - `GET /api/owner/analytics/overview`, `/advanced`, `/export/pdf`, `/export/excel` → `200 OK` for `COLLEGE_OWNER` and `403` for non-owner roles
+   - `GET /sw.js` → serves `collegebites-shell-v12`

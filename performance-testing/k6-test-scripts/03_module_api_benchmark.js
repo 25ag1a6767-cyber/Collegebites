@@ -41,7 +41,7 @@ export default function () {
   });
 
   group("B3_Pickup_And_Token_Board", () => {
-    const r = http.get(`${BASE_URL}/api/v1/pickup/board`, { tags: { module: "pickup_board" } });
+    const r = http.get(`${BASE_URL}/api/v1/pickup/public-board`, { tags: { module: "pickup_board" } });
     moduleDuration.add(r.timings.duration, { module: "pickup_board" });
     check(r, { "pickup board 200": (res) => res.status === 200 });
   });

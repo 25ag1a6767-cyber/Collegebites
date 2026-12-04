@@ -392,7 +392,7 @@ def list_grouped_kitchen_items(
     stmt = (
         select(Order)
         .options(selectinload(Order.items))
-        .where(Order.canteen_id == canteen_id)
+        .where(Order.canteen_id == canteen_id, Order.payment_status == "CONFIRMED")
         .order_by(Order.is_priority.desc(), Order.created_at.asc())
     )
     if not include_stale:

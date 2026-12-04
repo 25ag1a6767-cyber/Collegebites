@@ -5,6 +5,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy import and_, event, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.cache import NS_ANNOUNCEMENTS, cache_manager, invalidate_announcements
@@ -191,6 +192,7 @@ def _dispatch_role_web_push(
     msg: str,
     url_path: str,
     data: Optional[dict] = None,
+    sent_user_ids: Optional[set[UUID]] = None,
 ) -> None:
     if not settings.VAPID_PRIVATE_KEY or not settings.VAPID_PUBLIC_KEY:
         return
@@ -211,6 +213,10 @@ def _dispatch_role_web_push(
             or_(StaffProfile.assigned_canteen_id == canteen_id, StaffProfile.assigned_canteen_id.is_(None))
         )
     for p in db.scalars(stmt).all():
+        if sent_user_ids is not None:
+            if p.user_id in sent_user_ids:
+                continue
+            sent_user_ids.add(p.user_id)
         if p.web_push_subscriptions:
             _send_web_push_for_pref(p, title=title, msg=msg, url_path=url_path, data=data)
 
@@ -231,6 +237,7 @@ def _create_notification(
     dedup_key: Optional[str] = None,
     event_id: Optional[str] = None,
     metadata_json: Optional[dict] = None,
+    sent_web_push_users: Optional[set[UUID]] = None,
 ) -> tuple[Notification, bool]:
     eff_event_id = event_id or dedup_key
     if dedup_key:
@@ -265,8 +272,19 @@ def _create_notification(
         delivered_at=now if initial_status == "delivered" else None,
         metadata_json=metadata_json or {},
     )
-    db.add(n)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(n)
+            db.flush()
+    except IntegrityError:
+        existing = None
+        if dedup_key:
+            existing = db.scalar(select(Notification).where(Notification.dedup_key == dedup_key))
+        elif eff_event_id:
+            existing = db.scalar(select(Notification).where(Notification.event_id == eff_event_id))
+        if existing:
+            return existing, False
+        raise
 
     if channel == "in_app":
         _record_delivery(
@@ -308,7 +326,8 @@ def _create_notification(
             title=title,
             msg=message,
             url_path=url_path,
-            data={"event_type": event_type, "priority": safe_priority, **(metadata_json or {})},
+            data={"event_type": event_type, "event_id": eff_event_id, "priority": safe_priority, **(metadata_json or {})},
+            sent_user_ids=sent_web_push_users,
         )
     return n, True
 
@@ -328,7 +347,8 @@ def create_role_notifications(
     metadata_json: Optional[dict] = None,
 ) -> list[Notification]:
     created_rows: list[Notification] = []
-    for role_name in roles:
+    sent_web_push_users: set[UUID] = set()
+    for role_name in dict.fromkeys(roles):
         dedup = f"{event_id_base}:{role_name}"
         n, created = _create_notification(
             db,
@@ -343,6 +363,7 @@ def create_role_notifications(
             dedup_key=dedup,
             event_id=dedup,
             metadata_json=metadata_json,
+            sent_web_push_users=sent_web_push_users,
         )
         if created:
             created_rows.append(n)
@@ -931,7 +952,7 @@ def notify_system_maintenance(
     canteen_id: Optional[UUID] = None,
     actor_user_id: Optional[UUID] = None,
 ) -> list[Notification]:
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
     rows = create_role_notifications(
         db,
         roles=["college_admin", "canteen_manager", "kitchen_staff", "inventory_manager", "cashier", "pickup_staff", "food_safety_inspector", "customer"],
@@ -1046,6 +1067,22 @@ def _build_visible_notifications_stmt(
     return stmt
 
 
+def _dedup_role_notifications_for_viewer(rows: list[Notification]) -> list[Notification]:
+    """Collapse sibling role_target notifications sharing the same event_id_base for multi-role staff."""
+    seen: set[str] = set()
+    out: list[Notification] = []
+    for n in rows:
+        if n.user_id is None and n.role_target and (n.event_id or n.dedup_key):
+            raw_key = str(n.event_id or n.dedup_key)
+            suffix = f":{n.role_target}"
+            base_key = raw_key[: -len(suffix)] if raw_key.endswith(suffix) else raw_key
+            if base_key in seen:
+                continue
+            seen.add(base_key)
+        out.append(n)
+    return out
+
+
 def _query_visible_notifications(
     db: Session,
     user_id: UUID,
@@ -1070,15 +1107,14 @@ def _query_visible_notifications(
         event_type=event_type,
         delivery_status=delivery_status,
     ).order_by(Notification.created_at.desc())
-    if is_read is None and max_rows is not None:
-        stmt = stmt.limit(max_rows)
-    elif max_rows is not None:
+    if max_rows is not None:
         stmt = stmt.limit(max(max_rows * 3, 300))
 
-    rows = db.scalars(stmt).all()
+    rows = _dedup_role_notifications_for_viewer(list(db.scalars(stmt).all()))
     if is_read is None:
-        return list(rows)
-    return [n for n in rows if is_notification_read_for_user(n, user_id) == is_read]
+        return rows[:max_rows] if max_rows is not None else rows
+    filtered = [n for n in rows if is_notification_read_for_user(n, user_id) == is_read]
+    return filtered[:max_rows] if max_rows is not None else filtered
 
 
 def compute_notifications_watermark(
@@ -1150,24 +1186,6 @@ def list_my_notifications(
 ) -> list[Notification]:
     eff_limit = max(1, min(limit, 200))
     eff_offset = max(0, offset)
-    if is_read is None:
-        stmt = (
-            _build_visible_notifications_stmt(
-                user_id,
-                roles,
-                assigned_canteen_id=assigned_canteen_id,
-                q=q,
-                priority=priority,
-                category=category,
-                event_type=event_type,
-                delivery_status=delivery_status,
-            )
-            .order_by(Notification.created_at.desc())
-            .offset(eff_offset)
-            .limit(eff_limit)
-        )
-        return list(db.scalars(stmt).all())
-
     filtered = _query_visible_notifications(
         db,
         user_id,
@@ -1204,7 +1222,13 @@ def get_unread_count(
     eff_roles = _effective_notification_roles(roles)
     if not eff_roles:
         return direct_unread
-    role_stmt = select(Notification.is_read, Notification.metadata_json).where(
+    role_stmt = select(
+        Notification.is_read,
+        Notification.metadata_json,
+        Notification.role_target,
+        Notification.event_id,
+        Notification.dedup_key,
+    ).where(
         Notification.user_id.is_(None),
         Notification.channel == "in_app",
         Notification.role_target.in_(list(eff_roles)),
@@ -1215,8 +1239,16 @@ def get_unread_count(
             or_(Notification.canteen_id == assigned_canteen_id, Notification.canteen_id.is_(None))
         )
     uid_str = str(user_id)
+    seen_bases: set[str] = set()
     role_unread = 0
-    for is_r, meta in db.execute(role_stmt.order_by(Notification.created_at.desc()).limit(300)).all():
+    for is_r, meta, r_tgt, ev_id, d_key in db.execute(role_stmt.order_by(Notification.created_at.desc()).limit(300)).all():
+        raw_k = str(ev_id or d_key or "")
+        if r_tgt and raw_k:
+            suf = f":{r_tgt}"
+            base_k = raw_k[: -len(suf)] if raw_k.endswith(suf) else raw_k
+            if base_k in seen_bases:
+                continue
+            seen_bases.add(base_k)
         if not is_r and uid_str not in ((meta or {}).get("read_by_user_ids") or ()):
             role_unread += 1
     return direct_unread + role_unread

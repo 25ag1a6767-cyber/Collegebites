@@ -907,7 +907,7 @@ export const MenuTab: React.FC<{
                   Verified Nutrition &amp; Allergen Data
                 </label>
               </div>
-              <div className="grid grid-cols-5 gap-1.5">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                 <Input type="number" min="0" value={editCalories} onChange={(e) => setEditCalories(e.target.value)} placeholder="Kcal" />
                 <Input type="number" min="0" step="0.1" value={editProtein} onChange={(e) => setEditProtein(e.target.value)} placeholder="Protein g" />
                 <Input type="number" min="0" step="0.1" value={editCarbs} onChange={(e) => setEditCarbs(e.target.value)} placeholder="Carbs g" />

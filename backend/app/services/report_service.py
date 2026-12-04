@@ -1902,7 +1902,7 @@ def get_order_details_page(
 
     rows = db.execute(
         select(Order, Counter.name, User.full_name)
-        .join(Counter, Counter.id == Order.counter_id)
+        .outerjoin(Counter, Counter.id == Order.counter_id)
         .outerjoin(User, User.id == Order.customer_id)
         .where(*filters)
         .order_by(Order.created_at.desc())

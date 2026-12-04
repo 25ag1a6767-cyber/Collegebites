@@ -29,5 +29,9 @@ celery_app.conf.update(
             "task": "app.workers.tasks.scheduled_backup_and_reconcile_task",
             "schedule": crontab(minute=15, hour=2),
         },
+        "daily-closing-report-and-popularity": {
+            "task": "app.workers.tasks.daily_closing_report_task",
+            "schedule": crontab(minute=30, hour=22),
+        },
     },
 )

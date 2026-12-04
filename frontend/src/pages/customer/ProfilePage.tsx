@@ -471,7 +471,7 @@ export const ProfilePage: React.FC = () => {
                           variant="outline"
                           onClick={() => downloadInvoicePdf(sub.subscription_number)}
                         >
-                          <Download className="h-3 w-3" /> Tax Invoice PDF
+                          <Download className="h-3 w-3" /> Order Receipt / Invoice PDF
                         </Button>
                       </div>
                     </div>
@@ -553,7 +553,7 @@ export const ProfilePage: React.FC = () => {
                   )}
                   {bo.payment_status === "CONFIRMED" && (
                     <Button size="sm" variant="outline" onClick={() => downloadInvoicePdf(bo.bulk_order_number)}>
-                      <Download className="h-3 w-3" /> Event Tax Invoice PDF
+                      <Download className="h-3 w-3" /> Event Order Invoice PDF
                     </Button>
                   )}
                 </div>

@@ -1,4 +1,4 @@
-const CACHE_NAME = "collegebites-shell-v11";
+const CACHE_NAME = "collegebites-shell-v12";
 const PRECACHE_URLS = [
   "/",
   "/index.html",
@@ -106,7 +106,7 @@ self.addEventListener("fetch", (event) => {
 });
 
 self.addEventListener("push", (event) => {
-  let payload = { title: "CollegeBites Order Update", body: "Your order status has changed.", url: "/orders" };
+  let payload = { title: "CollegeBites Order Update", body: "Your order status has changed.", url: "/orders", tag: "" };
   try {
     if (event.data) {
       const parsed = event.data.json();
@@ -114,14 +114,17 @@ self.addEventListener("push", (event) => {
         title: parsed.title || payload.title,
         body: parsed.body || parsed.message || payload.body,
         url: parsed.url || payload.url,
+        tag: parsed.tag || (parsed.data && (parsed.data.event_id || parsed.data.order_number)) || "",
       };
     }
   } catch {
     if (event.data) payload.body = event.data.text();
   }
+  const dedupTag = payload.tag || `cb:${payload.url}:${payload.title}`.slice(0, 120);
   event.waitUntil(
     self.registration.showNotification(payload.title, {
       body: payload.body,
+      tag: dedupTag,
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
       data: { url: payload.url },

@@ -258,10 +258,13 @@ class CacheManager:
     def delete_key(self, namespace: str, key: str) -> None:
         full_key = self._full_key(namespace, key)
         self._l1.delete(full_key)
-        try:
-            get_redis().delete(full_key)
-        except redis.exceptions.RedisError:
-            self._inc("redis_errors")
+        if not self._redis_circuit_open():
+            try:
+                get_redis().delete(full_key)
+                self._close_redis_circuit()
+            except redis.exceptions.RedisError:
+                self._inc("redis_errors")
+                self._trip_redis_circuit()
 
     def invalidate_namespace(self, namespace: str) -> None:
         """Atomically bump namespace version so all workers & filter variants invalidate in O(1)."""

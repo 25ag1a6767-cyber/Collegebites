@@ -1,7 +1,7 @@
 import csv
 import io
 import re
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
 from uuid import UUID
@@ -11,7 +11,7 @@ from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.cache import NS_MENU, cache_manager, invalidate_menu
-from app.core.time_utils import get_college_tz, now_college
+from app.core.time_utils import get_college_tz, now_college, today_college
 from app.models.auth import User
 from app.models.college import Canteen, CollegeSettings, Kitchen, KitchenStation
 from app.models.order import CartItem, OrderItem
@@ -1050,8 +1050,8 @@ def import_menu_csv(db: Session, canteen_id: UUID, csv_text: str, actor_user_id:
             base_price = Decimal(str(row.get("base_price") or "0.00")).quantize(Decimal("0.01"))
             if base_price < 0:
                 raise ValueError("base_price must be non-negative")
-            tax_raw = (row.get("tax_rate_percent") or "").strip()
-            tax_rate = Decimal(tax_raw).quantize(Decimal("0.01")) if tax_raw else None
+            # Exact-menu-price policy: zero checkout tax rate persisted on all menu items
+            tax_rate = Decimal("0.00")
             prep_time = max(1, int(row.get("prep_time_minutes") or 10))
             cal_raw = (row.get("calories") or "").strip()
             calories = int(cal_raw) if cal_raw else None
@@ -1119,3 +1119,126 @@ def import_menu_csv(db: Session, canteen_id: UUID, csv_text: str, actor_user_id:
     db.commit()
     invalidate_menu(canteen_id)
     return {"created": created_count, "updated": updated_count, "errors": errors}
+
+
+def recalculate_item_popularity_scores(db: Session, canteen_id: Optional[UUID] = None, days: int = 30) -> dict:
+    """Dynamically compute FoodItem.popularity_score and is_popular from verified paid non-cancelled orders."""
+    from app.models.order import Order, OrderItem
+
+    since_utc = datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 365)))
+    canteen_stmt = select(Canteen.id).where(Canteen.is_active.is_(True))
+    if canteen_id:
+        canteen_stmt = canteen_stmt.where(Canteen.id == canteen_id)
+    canteen_ids = list(db.scalars(canteen_stmt).all())
+    updated_items = 0
+    for cid in canteen_ids:
+        foods = list(db.scalars(select(FoodItem).where(FoodItem.canteen_id == cid, FoodItem.is_active.is_(True))).all())
+        if not foods:
+            continue
+        rows = db.execute(
+            select(OrderItem.food_item_id, func.coalesce(func.sum(OrderItem.quantity), 0))
+            .join(Order, Order.id == OrderItem.order_id)
+            .where(
+                Order.canteen_id == cid,
+                Order.payment_status == "CONFIRMED",
+                Order.status.notin_(("CANCELLED", "REJECTED", "PAYMENT_FAILED")),
+                Order.created_at >= since_utc,
+                OrderItem.food_item_id.is_not(None),
+            )
+            .group_by(OrderItem.food_item_id)
+        ).all()
+        qty_map = {fid: int(q or 0) for fid, q in rows if fid}
+        if not qty_map:
+            continue
+        max_qty = max(qty_map.values()) or 1
+        sorted_qtys = sorted((q for q in qty_map.values() if q >= 3), reverse=True)
+        top_cutoff = sorted_qtys[max(0, len(sorted_qtys) // 5)] if sorted_qtys else None
+        for f in foods:
+            sold = qty_map.get(f.id, 0)
+            score = int(round((sold / max_qty) * 100)) if sold > 0 else 0
+            f.popularity_score = score
+            if top_cutoff is not None:
+                f.is_popular = sold >= top_cutoff and sold >= 3
+            updated_items += 1
+        invalidate_menu(cid)
+    return {"updated_items": updated_items, "lookback_days": days}
+
+
+def get_food_item_sales_history(db: Session, item_id: UUID, days: int = 30) -> dict:
+    """Return verified item-level sales history, daily trend, and canteen popularity rank."""
+    from app.models.order import Order, OrderItem
+
+    item = db.get(FoodItem, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Food item not found")
+    eff_days = max(1, min(days, 365))
+    tz = get_college_tz()
+    today_local = today_college()
+    start_d = today_local - timedelta(days=eff_days - 1)
+    start_utc = datetime.combine(start_d, time.min, tzinfo=tz).astimezone(timezone.utc)
+    end_utc = datetime.combine(today_local, time.max, tzinfo=tz).astimezone(timezone.utc)
+
+    rows = db.execute(
+        select(Order.created_at, OrderItem.quantity, OrderItem.line_total)
+        .join(Order, Order.id == OrderItem.order_id)
+        .where(
+            OrderItem.food_item_id == item.id,
+            Order.payment_status == "CONFIRMED",
+            Order.status.notin_(("CANCELLED", "REJECTED", "PAYMENT_FAILED")),
+            Order.created_at >= start_utc,
+            Order.created_at <= end_utc,
+        )
+    ).all()
+
+    daily_map: dict[str, dict] = {
+        (start_d + timedelta(days=i)).isoformat(): {
+            "date": (start_d + timedelta(days=i)).isoformat(),
+            "quantity_sold": 0,
+            "revenue": 0.0,
+        }
+        for i in range(eff_days)
+    }
+    total_qty = 0
+    total_rev = Decimal("0.00")
+    for created_at, qty, line_tot in rows:
+        dt_u = created_at.replace(tzinfo=timezone.utc) if created_at.tzinfo is None else created_at
+        d_str = dt_u.astimezone(tz).date().isoformat()
+        q_i = int(qty or 0)
+        r_d = Decimal(str(line_tot or 0))
+        total_qty += q_i
+        total_rev += r_d
+        if d_str in daily_map:
+            daily_map[d_str]["quantity_sold"] += q_i
+            daily_map[d_str]["revenue"] = round(daily_map[d_str]["revenue"] + float(r_d), 2)
+
+    # Canteen rank among sold items in the same window
+    rank_rows = db.execute(
+        select(OrderItem.food_item_id, func.coalesce(func.sum(OrderItem.quantity), 0).label("q"))
+        .join(Order, Order.id == OrderItem.order_id)
+        .where(
+            Order.canteen_id == item.canteen_id,
+            Order.payment_status == "CONFIRMED",
+            Order.status.notin_(("CANCELLED", "REJECTED", "PAYMENT_FAILED")),
+            Order.created_at >= start_utc,
+            Order.created_at <= end_utc,
+            OrderItem.food_item_id.is_not(None),
+        )
+        .group_by(OrderItem.food_item_id)
+        .order_by(func.coalesce(func.sum(OrderItem.quantity), 0).desc())
+    ).all()
+    rank_idx = next((idx for idx, (fid, _) in enumerate(rank_rows, start=1) if fid == item.id), None)
+
+    return {
+        "food_item_id": str(item.id),
+        "item_name": item.name,
+        "canteen_id": str(item.canteen_id),
+        "lookback_days": eff_days,
+        "has_data": total_qty > 0,
+        "total_quantity_sold": total_qty,
+        "total_revenue": float(total_rev.quantize(Decimal("0.01"))),
+        "popularity_score": int(item.popularity_score or 0),
+        "is_popular": bool(item.is_popular),
+        "canteen_sales_rank": rank_idx,
+        "ranked_items_total": len(rank_rows),
+        "daily_history": list(daily_map.values()),
+    }

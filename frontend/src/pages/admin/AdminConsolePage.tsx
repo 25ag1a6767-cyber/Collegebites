@@ -179,6 +179,13 @@ export const AdminConsolePage: React.FC = () => {
     queryFn: async () => (await api.get(`/support/tickets${!isCollegeAdmin && activeCanteenId ? `?canteen_id=${activeCanteenId}` : ""}`)).data,
   });
 
+  const { data: feedbackSummary, refetch: refetchFeedback } = useQuery<any>({
+    queryKey: ["admin-feedback-summary", activeCanteenId],
+    enabled: tab === "support",
+    queryFn: async () =>
+      (await api.get(`/support/admin/feedback-summary?days=30${!isCollegeAdmin && activeCanteenId ? `&canteen_id=${activeCanteenId}` : ""}`)).data,
+  });
+
   const { data: auditLogs = [] } = useQuery<any[]>({
     queryKey: ["admin-audits"],
     enabled: tab === "system" && isCollegeAdmin,
@@ -380,6 +387,112 @@ export const AdminConsolePage: React.FC = () => {
       {tab === "promotions" && <PromotionsTab activeCanteenId={activeCanteenId} />}
 
       {tab === "support" && (
+        <div className="space-y-5">
+          {feedbackSummary && (
+            <Card className="p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-bold text-slate-900">Customer Feedback &amp; Sentiment Intelligence (Last 30 Days)</h2>
+                  <p className="text-xs text-slate-500">
+                    Verified database reviews only — zero fabricated ratings or comments.
+                  </p>
+                </div>
+                <Button size="sm" variant="outline" onClick={() => refetchFeedback()}>
+                  Refresh Feedback
+                </Button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-xl border border-slate-200 p-3">
+                  <div className="text-[11px] font-bold uppercase text-slate-500">Total Reviews</div>
+                  <div className="mt-1 text-xl font-black text-slate-900">{feedbackSummary.total_reviews ?? 0}</div>
+                </div>
+                <div className="rounded-xl border border-slate-200 p-3">
+                  <div className="text-[11px] font-bold uppercase text-slate-500">Average Rating</div>
+                  <div className="mt-1 text-xl font-black text-[#76010d]">
+                    {feedbackSummary.average_rating != null ? `${feedbackSummary.average_rating} / 5` : "—"}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3">
+                  <div className="text-[11px] font-bold uppercase text-emerald-700">Positive Sentiment</div>
+                  <div className="mt-1 text-xl font-black text-emerald-800">
+                    {feedbackSummary.sentiment_breakdown?.positive ?? 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-3">
+                  <div className="text-[11px] font-bold uppercase text-rose-700">Negative Sentiment</div>
+                  <div className="mt-1 text-xl font-black text-rose-800">
+                    {feedbackSummary.sentiment_breakdown?.negative ?? 0}
+                  </div>
+                </div>
+              </div>
+              {(feedbackSummary.common_complaints?.length > 0 || feedbackSummary.frequently_praised_items?.length > 0) && (
+                <div className="grid gap-3 md:grid-cols-2 text-xs">
+                  <div className="rounded-xl border border-rose-200/70 bg-rose-50/40 p-3 space-y-1">
+                    <div className="font-bold text-rose-900">Top Complaint Themes</div>
+                    {(feedbackSummary.common_complaints || []).length === 0 ? (
+                      <div className="text-slate-500">No recurring complaints detected.</div>
+                    ) : (
+                      (feedbackSummary.common_complaints || []).slice(0, 5).map((c: any) => (
+                        <div key={c.theme} className="flex justify-between">
+                          <span>{c.theme}</span>
+                          <strong>{c.mentions}</strong>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                  <div className="rounded-xl border border-emerald-200/70 bg-emerald-50/40 p-3 space-y-1">
+                    <div className="font-bold text-emerald-900">Frequently Praised Dishes</div>
+                    {(feedbackSummary.frequently_praised_items || []).length === 0 ? (
+                      <div className="text-slate-500">No praised items recorded yet.</div>
+                    ) : (
+                      (feedbackSummary.frequently_praised_items || []).slice(0, 5).map((p: any) => (
+                        <div key={p.food_item_id || p.item_name} className="flex justify-between">
+                          <span>{p.item_name}</span>
+                          <strong>{p.average_rating}★ ({p.positive_reviews})</strong>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+              {(feedbackSummary.recent_reviews || []).length > 0 && (
+                <div className="space-y-1.5 max-h-56 overflow-y-auto border-t border-slate-100 pt-3">
+                  <div className="text-[11px] font-bold uppercase text-slate-500">Recent Reviews &amp; Moderation</div>
+                  {(feedbackSummary.recent_reviews || []).slice(0, 10).map((r: any) => (
+                    <div key={r.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900">
+                          {r.rating}★ • {r.food_item_name || "Overall Experience"} •{" "}
+                          <span className="capitalize text-slate-600">{String(r.category || "food_quality").replace("_", " ")}</span>
+                        </div>
+                        {r.comment && <div className="text-slate-600 truncate max-w-xl">{r.comment}</div>}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Badge tone={r.sentiment === "positive" ? "green" : r.sentiment === "negative" ? "red" : "slate"}>
+                          {r.sentiment}
+                        </Badge>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={async () => {
+                            try {
+                              await api.patch(`/support/reviews/${r.id}/visibility`, { is_visible: !r.is_visible });
+                              pushToast(r.is_visible ? "Review hidden from public menu" : "Review restored", "info");
+                              refetchFeedback();
+                            } catch (err) {
+                              pushToast(getApiError(err), "error");
+                            }
+                          }}
+                        >
+                          {r.is_visible ? "Hide" : "Show"}
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Card>
+          )}
         <Card className="p-5 space-y-3">
           <h2 className="font-bold text-slate-900">Customer Support Tickets ({tickets.length})</h2>
           {tickets.map((t) => (
@@ -520,6 +633,7 @@ export const AdminConsolePage: React.FC = () => {
             </div>
           ))}
         </Card>
+        </div>
       )}
 
       {tab === "reconciliation" && (

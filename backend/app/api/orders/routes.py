@@ -1,13 +1,16 @@
+from datetime import date, datetime, time, timezone
 from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.database import get_db
 from app.core.http_cache import set_private_no_store, set_public_cache
+from app.core.rate_limit import limiter
+from app.core.time_utils import get_college_tz
 from app.core.permissions import (
     ROLE_CANTEEN_MANAGER,
     ROLE_CASHIER,
@@ -22,6 +25,7 @@ from app.core.permissions import (
     scoped_counter_for_principal,
 )
 from app.models.order import Order, OrderItem
+from app.models.payment import PickupToken
 from app.schemas.order import CheckoutRequest, OrderCancelRequest, OrderOut, PickupSlotOut
 from app.services import order_service
 
@@ -68,15 +72,45 @@ def _load_my_orders(
     principal: AuthenticatedPrincipal,
     limit: int,
     offset: int,
+    *,
+    order_status: Optional[str] = None,
+    q: Optional[str] = None,
+    canteen_id: Optional[UUID] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
 ) -> list[OrderOut]:
-    orders = db.scalars(
+    stmt = (
         select(Order)
         .options(selectinload(Order.items).selectinload(OrderItem.customizations), selectinload(Order.status_history))
         .where(Order.customer_id == principal.user.id, Order.is_guest.is_(False))
-        .order_by(Order.created_at.desc())
-        .offset(offset)
-        .limit(limit)
-    ).all()
+    )
+    if order_status and order_status.strip():
+        statuses = [s.strip().upper() for s in order_status.split(",") if s.strip()]
+        if len(statuses) == 1:
+            stmt = stmt.where(Order.status == statuses[0])
+        elif statuses:
+            stmt = stmt.where(Order.status.in_(statuses))
+    if canteen_id:
+        stmt = stmt.where(Order.canteen_id == canteen_id)
+    tz = get_college_tz()
+    if date_from:
+        start_utc = datetime.combine(date_from, time.min, tzinfo=tz).astimezone(timezone.utc)
+        stmt = stmt.where(Order.created_at >= start_utc)
+    if date_to:
+        end_utc = datetime.combine(date_to, time.max, tzinfo=tz).astimezone(timezone.utc)
+        stmt = stmt.where(Order.created_at <= end_utc)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        item_match_ids = select(OrderItem.order_id).where(OrderItem.item_name.ilike(like))
+        tok_match_ids = select(PickupToken.order_id).where(PickupToken.token_code.ilike(like))
+        stmt = stmt.where(
+            or_(
+                Order.order_number.ilike(like),
+                Order.id.in_(item_match_ids),
+                Order.id.in_(tok_match_ids),
+            )
+        )
+    orders = db.scalars(stmt.order_by(Order.created_at.desc()).offset(offset).limit(limit)).all()
     return order_service.serialize_orders_batch(db, list(orders))
 
 
@@ -85,11 +119,26 @@ def my_orders(
     response: Response,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    q: Optional[str] = Query(default=None, max_length=120),
+    canteen_id: Optional[UUID] = Query(default=None),
+    date_from: Optional[date] = Query(default=None),
+    date_to: Optional[date] = Query(default=None),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
     set_private_no_store(response)
-    return _load_my_orders(db, principal, limit, offset)
+    return _load_my_orders(
+        db,
+        principal,
+        limit,
+        offset,
+        order_status=status_filter,
+        q=q,
+        canteen_id=canteen_id,
+        date_from=date_from,
+        date_to=date_to,
+    )
 
 
 @router.get("/my-orders", response_model=list[OrderOut])
@@ -97,11 +146,37 @@ def my_orders_alias(
     response: Response,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    q: Optional[str] = Query(default=None, max_length=120),
+    canteen_id: Optional[UUID] = Query(default=None),
+    date_from: Optional[date] = Query(default=None),
+    date_to: Optional[date] = Query(default=None),
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
     set_private_no_store(response)
-    return _load_my_orders(db, principal, limit, offset)
+    return _load_my_orders(
+        db,
+        principal,
+        limit,
+        offset,
+        order_status=status_filter,
+        q=q,
+        canteen_id=canteen_id,
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+
+@router.post("/{order_id}/reorder")
+def reorder_previous(
+    order_id: UUID,
+    response: Response,
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    db: Session = Depends(get_db),
+):
+    set_private_no_store(response)
+    return order_service.reorder_previous_order(db, order_id=order_id, user_id=principal.user.id)
 
 
 class GuestOrderLookupRequest(BaseModel):
@@ -110,7 +185,13 @@ class GuestOrderLookupRequest(BaseModel):
 
 
 @router.post("/guest/lookup", response_model=list[OrderOut])
-def guest_order_lookup(payload: GuestOrderLookupRequest, response: Response, db: Session = Depends(get_db)):
+@limiter.limit("12/minute")
+def guest_order_lookup(
+    request: Request,
+    payload: GuestOrderLookupRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
     set_private_no_store(response)
     return order_service.lookup_guest_orders(
         db, order_number=payload.order_number, guest_contact=payload.guest_contact

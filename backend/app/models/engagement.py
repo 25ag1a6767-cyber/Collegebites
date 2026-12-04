@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -39,6 +39,13 @@ class Notification(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_notifications_user_read_created", "user_id", "is_read", "created_at"),
         Index("ix_notifications_role_created", "role_target", "created_at"),
         Index("ix_notifications_priority_cat", "priority", "category", "created_at"),
+        Index(
+            "uq_notifications_dedup_key",
+            "dedup_key",
+            unique=True,
+            postgresql_where=text("dedup_key IS NOT NULL"),
+            sqlite_where=text("dedup_key IS NOT NULL"),
+        ),
     )
 
     user_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
@@ -102,12 +109,16 @@ class Review(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     user_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
     order_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("orders.id", ondelete="SET NULL"), index=True)
-    food_item_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("food_items.id", ondelete="CASCADE"), nullable=False, index=True
+    food_item_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        ForeignKey("food_items.id", ondelete="CASCADE"), nullable=True, index=True
     )
     canteen_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("canteens.id", ondelete="CASCADE"), nullable=False)
     rating: Mapped[int] = mapped_column(Integer, nullable=False)  # 1..5
+    category: Mapped[str] = mapped_column(String(32), nullable=False, default="food_quality")  # food_quality | service | hygiene | queue | general
     comment: Mapped[Optional[str]] = mapped_column(Text)
+    sentiment: Mapped[Optional[str]] = mapped_column(String(16))  # positive | neutral | negative
+    sentiment_score: Mapped[Optional[float]] = mapped_column(Float)  # -1.0 .. +1.0
+    is_anonymous: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_visible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 

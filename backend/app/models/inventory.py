@@ -3,7 +3,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, Money, QuantityNumeric, TimestampMixin, UUIDPrimaryKeyMixin
@@ -88,6 +88,15 @@ class StockMovement(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     __tablename__ = "stock_movements"
     __table_args__ = (
         Index("ix_stock_movements_item", "inventory_item_id", "created_at"),
+        Index(
+            "uq_stock_movement_order_deduct",
+            "inventory_item_id",
+            "reference_type",
+            "reference_id",
+            unique=True,
+            postgresql_where=text("reference_type = 'order' AND movement_type = 'order_deduct'"),
+            sqlite_where=text("reference_type = 'order' AND movement_type = 'order_deduct'"),
+        ),
     )
 
     inventory_item_id: Mapped[uuid.UUID] = mapped_column(

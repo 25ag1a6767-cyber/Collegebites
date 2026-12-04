@@ -3,7 +3,6 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useQuery } from "@tanstack/react-query";
 import { canteensApi } from "../src/api/canteens.api";
 import { tokensApi } from "../src/api/tokens.api";
-import { useMobileRealtimeWs } from "../src/hooks/useMobileRealtimeWs";
 import { useMobileStore } from "../src/store/useMobileStore";
 
 export default function BoardScreen() {
@@ -17,26 +16,20 @@ export default function BoardScreen() {
 
   const activeId = pickedId || selectedCanteenId || "all";
 
-  const { status: syncStatus } = useMobileRealtimeWs({
-    enabled: Boolean(activeId),
-    wsPath: activeId === "all" ? "/ws/board/all" : `/ws/board/${activeId}`,
-    queryKeys: [["m-board", activeId]],
-  });
-
   const { data: board, isLoading: boardLoading, isError: boardError } = useQuery<any>({
-    queryKey: ["m-board", activeId],
+    queryKey: ["m-public-board", activeId],
     enabled: Boolean(activeId),
     queryFn: () => tokensApi.getBoard(activeId),
     staleTime: 0,
-    refetchInterval: syncStatus === "live" ? false : 3000,
+    refetchInterval: 3000,
   });
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={{ gap: 14, paddingBottom: 32 }}>
       <View style={styles.statusRow}>
-        <Text style={styles.boardTitle}>{board?.canteen_name || "Live Token Board"}</Text>
-        <View style={[styles.syncBadge, syncStatus === "live" ? styles.syncLive : styles.syncWarn]}>
-          <Text style={styles.syncTxt}>{syncStatus === "live" ? "LIVE WS" : "POLLING 3S"}</Text>
+        <Text style={styles.boardTitle}>{board?.canteen_name || "Live Pickup Board"}</Text>
+        <View style={[styles.syncBadge, boardError ? styles.syncWarn : styles.syncLive]}>
+          <Text style={styles.syncTxt}>{boardError ? "RETRYING" : "LIVE 3S"}</Text>
         </View>
       </View>
       {boardLoading && !board && <Text style={styles.emptyTxt}>Loading live token board...</Text>}
@@ -49,7 +42,7 @@ export default function BoardScreen() {
           onPress={() => setPickedId("all")}
           style={[styles.pill, activeId === "all" && styles.pillActive]}
         >
-          <Text style={[styles.pillTxt, activeId === "all" && { color: "#fff" }]}>All Canteens</Text>
+          <Text style={[styles.pillTxt, activeId === "all" && { color: "#fff" }]}>All Counters</Text>
         </Pressable>
         {canteens.map((c) => {
           const active = c.id === activeId;
@@ -65,26 +58,25 @@ export default function BoardScreen() {
         })}
       </ScrollView>
 
-      <Text style={styles.header}>NOW PREPARING ({board?.now_preparing?.length || 0})</Text>
-      <View style={styles.grid}>
-        {(board?.now_preparing || []).map((t: any) => (
-          <View key={t.order_id || t.token_code} style={styles.prepCard}>
-            <Text style={styles.prepToken}>{t.token_code}</Text>
-            <Text style={styles.statusTxt}>{t.order_status}</Text>
-            {t.item_summary ? <Text style={styles.itemTxt}>{t.item_summary}</Text> : null}
-          </View>
-        ))}
-        {(!board?.now_preparing || board.now_preparing.length === 0) && (
-          <Text style={styles.emptyTxt}>No orders currently in preparation.</Text>
-        )}
-      </View>
+      {(board?.counters || []).length > 0 && (
+        <View style={styles.grid}>
+          {(board.counters || []).map((col: any) => (
+            <View key={`${col.canteen_name}-${col.counter_code}`} style={styles.counterSummaryCard}>
+              <Text style={styles.counterCode}>{col.counter_name}</Text>
+              <Text style={styles.statusTxt}>
+                {col.ready_tokens?.length || 0} Ready • {col.preparing_count || 0} Preparing
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
 
       <Text style={[styles.header, { color: "#34d399" }]}>
         READY FOR PICKUP ({board?.ready_for_pickup?.length || 0})
       </Text>
       <View style={styles.grid}>
         {(board?.ready_for_pickup || []).map((t: any) => (
-          <View key={t.order_id || t.token_code} style={styles.readyCard}>
+          <View key={`${t.counter_code}-${t.token_code}`} style={styles.readyCard}>
             <Text style={styles.readyToken}>{t.token_code}</Text>
             <Text style={styles.counterTxt}>Collect at {t.counter_name}</Text>
           </View>
@@ -93,17 +85,31 @@ export default function BoardScreen() {
           <Text style={styles.emptyTxt}>No orders waiting at counter right now.</Text>
         )}
       </View>
+
+      <Text style={styles.header}>NOW PREPARING ({board?.now_preparing?.length || 0})</Text>
+      <View style={styles.grid}>
+        {(board?.now_preparing || []).map((t: any) => (
+          <View key={`${t.counter_code}-${t.token_code}`} style={styles.prepCard}>
+            <Text style={styles.prepToken}>{t.token_code}</Text>
+            <Text style={styles.statusTxt}>{t.counter_name} • {t.status}</Text>
+          </View>
+        ))}
+        {(!board?.now_preparing || board.now_preparing.length === 0) && (
+          <Text style={styles.emptyTxt}>No orders currently in preparation.</Text>
+        )}
+      </View>
+
       <Text style={[styles.header, { color: "#94a3b8" }]}>
-        RECENTLY COMPLETED ({board?.recently_completed?.length || 0})
+        RECENTLY COLLECTED ({board?.recently_collected?.length || 0})
       </Text>
       <View style={styles.grid}>
-        {(board?.recently_completed || []).map((t: any) => (
-          <View key={t.order_id || t.token_code} style={[styles.prepCard, { opacity: 0.7 }]}>
+        {(board?.recently_collected || []).map((t: any) => (
+          <View key={`${t.counter_code}-${t.token_code}`} style={[styles.prepCard, { opacity: 0.7 }]}>
             <Text style={styles.prepToken}>{t.token_code}</Text>
             <Text style={styles.statusTxt}>{t.counter_name}</Text>
           </View>
         ))}
-        {(!board?.recently_completed || board.recently_completed.length === 0) && (
+        {(!board?.recently_collected || board.recently_collected.length === 0) && (
           <Text style={styles.emptyTxt}>Completed tokens will appear here after handover.</Text>
         )}
       </View>
@@ -124,10 +130,11 @@ const styles = StyleSheet.create({
   pillTxt: { color: "#cbd5e1", fontWeight: "700", fontSize: 12 },
   header: { color: "#fbbf24", fontWeight: "900", fontSize: 15, letterSpacing: 1 },
   grid: { flexDirection: "row", flexWrap: "wrap", gap: 10 },
+  counterSummaryCard: { width: "47%", backgroundColor: "#1e293b", borderRadius: 12, padding: 12, borderWidth: 1, borderColor: "#334155" },
+  counterCode: { color: "#f8fafc", fontSize: 13, fontWeight: "800" },
   prepCard: { width: "47%", backgroundColor: "#1e293b", borderRadius: 14, padding: 16, alignItems: "center" },
   prepToken: { color: "#fff", fontSize: 28, fontWeight: "900" },
-  statusTxt: { color: "#94a3b8", fontSize: 11, fontWeight: "700", marginTop: 4 },
-  itemTxt: { color: "#cbd5e1", fontSize: 10, marginTop: 4, textAlign: "center" },
+  statusTxt: { color: "#94a3b8", fontSize: 11, fontWeight: "700", marginTop: 4, textAlign: "center" },
   readyCard: { width: "47%", backgroundColor: "#065f46", borderRadius: 14, padding: 16, alignItems: "center" },
   readyToken: { color: "#fff", fontSize: 32, fontWeight: "900" },
   counterTxt: { color: "#a7f3d0", fontSize: 11, fontWeight: "700", marginTop: 4, textAlign: "center" },

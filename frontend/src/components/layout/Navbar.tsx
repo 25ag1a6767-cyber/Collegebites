@@ -56,7 +56,13 @@ const STAFF_LINKS: OpsLink[] = [
   { to: "/pickup", label: "Pickup Scan", icon: QrCode, group: "Service", roles: ["pickup_staff", "cashier", ...ADMIN_ROLES] },
   { to: "/token-board", label: "Token Board", icon: Tv, group: "Service", roles: ["kitchen_staff", "pickup_staff", "cashier", ...ADMIN_ROLES] },
   { to: "/admin", label: "Admin", icon: LayoutDashboard, group: "Management", roles: ADMIN_ROLES },
-  { to: "/command-center", label: "Command Center", icon: Activity, group: "Management", roles: ADMIN_ROLES },
+  {
+    to: "/command-center",
+    label: "Command Center",
+    icon: Activity,
+    group: "Management",
+    roles: ["kitchen_staff", "inventory_manager", "pickup_staff", "cashier", "food_safety_inspector", ...ADMIN_ROLES],
+  },
   { to: "/inventory", label: "Inventory", icon: Package, group: "Management", roles: ["inventory_manager", ...ADMIN_ROLES] },
   {
     to: "/staff",
@@ -321,6 +327,9 @@ const NavbarContent: React.FC = () => {
           <Link to="/orders" aria-current={isActive("/orders") ? "page" : undefined} className={navLinkCls(isActive("/orders"))}>
             {user ? "My Orders & Receipts" : "My Receipts"}
           </Link>
+          <Link to="/board" aria-current={isActive("/board") ? "page" : undefined} className={navLinkCls(isActive("/board"))}>
+            Live Board
+          </Link>
           <Link to="/support" aria-current={isActive("/support") ? "page" : undefined} className={navLinkCls(isActive("/support"))}>
             Support
           </Link>
@@ -570,6 +579,7 @@ const NavbarContent: React.FC = () => {
               { to: "/", label: "Menu", active: pathname === "/" },
               { to: "/campus-hub", label: "Campus Live & Voice", active: isActive("/campus-hub") },
               { to: "/orders", label: user ? "My Orders" : "My Receipts", active: isActive("/orders") },
+              { to: "/board", label: "Live Pickup Board", active: isActive("/board") },
               { to: "/support", label: "Support", active: isActive("/support") },
             ].map((l) => (
               <Link

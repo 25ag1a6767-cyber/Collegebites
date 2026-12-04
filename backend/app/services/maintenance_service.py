@@ -41,26 +41,26 @@ def cleanup_expired_auth_artifacts(db: Session) -> dict[str, int]:
 
 
 def scan_inventory_alerts(db: Session) -> dict[str, int]:
-    """Create unread in-app low-stock & expiry alerts for active canteens through Notification Center without duplicates."""
+    """Create daily in-app low-stock & expiry alerts for active canteens through Notification Center without duplicates."""
+    from app.core.time_utils import today_college
     from app.services.notification_service import create_role_notifications
 
     alerts_created = 0
     canteens = db.scalars(select(Canteen).where(Canteen.is_active.is_(True))).all()
-    day_bucket = datetime.now(timezone.utc).strftime("%Y%m%d")
+    day_bucket = today_college().strftime("%Y%m%d")
     for canteen in canteens:
         alerts = get_inventory_alerts(db, canteen.id)
         low_cnt = len(alerts["low_stock"])
         exp_cnt = len(alerts["expiring_soon"])
         if low_cnt == 0 and exp_cnt == 0:
             continue
-        existing = db.scalar(
-            select(Notification).where(
-                Notification.canteen_id == canteen.id,
-                Notification.event_type == "inventory_alert",
-                Notification.is_read.is_(False),
+        event_base = f"inv_scan:{canteen.id}:{day_bucket}"
+        existing_today = db.scalar(
+            select(Notification.id).where(
+                Notification.dedup_key.in_((f"{event_base}:inventory_manager", f"{event_base}:canteen_manager"))
             )
         )
-        if existing:
+        if existing_today:
             continue
         parts = []
         if low_cnt:
@@ -76,7 +76,7 @@ def scan_inventory_alerts(db: Session) -> dict[str, int]:
             priority="high",
             title=f"Inventory Alert • {canteen.name}",
             message=f"Action required in {canteen.name}: {', '.join(parts)}.",
-            event_id_base=f"inv_scan:{canteen.id}:{day_bucket}",
+            event_id_base=event_base,
         )
         if created:
             alerts_created += 1
@@ -113,6 +113,16 @@ def run_scheduled_maintenance(
     sla_sweep_stats = sweep_active_order_sla_deadlines(db)
     print_recovery_stats = process_retryable_network_print_jobs(db)
     backup_stats = backup_service.run_scheduled_backup_if_due(db, trigger="cron")
+    from app.services import command_center_service, menu_service
+
+    daily_closing_stats = command_center_service.ensure_daily_closing_report_if_due(db)
+    popularity_updated = 0
+    try:
+        for canteen in db.scalars(select(Canteen).where(Canteen.is_active.is_(True))).all():
+            pop_res = menu_service.recalculate_item_popularity_scores(db, canteen.id)
+            popularity_updated += int(pop_res.get("updated_items", 0))
+    except Exception:
+        pass
     record_audit_log(
         db,
         action="system.maintenance_run",
@@ -130,6 +140,8 @@ def run_scheduled_maintenance(
             "sla_events_triggered": sla_sweep_stats.get("events_triggered", 0),
             "print_jobs_recovered": print_recovery_stats.get("completed", 0),
             "backup_ran": backup_stats.get("ran", False),
+            "daily_closing_ran": daily_closing_stats.get("ran", False),
+            "popularity_items_updated": popularity_updated,
         },
     )
     db.commit()
@@ -145,4 +157,6 @@ def run_scheduled_maintenance(
         "sla_sweep": sla_sweep_stats,
         "print_recovery": print_recovery_stats,
         "backup_status": backup_stats,
+        "daily_closing_status": daily_closing_stats,
+        "popularity_items_updated": popularity_updated,
     }

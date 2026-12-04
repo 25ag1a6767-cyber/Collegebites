@@ -54,8 +54,8 @@ export default function () {
   const endpoints = [
     "/health",
     "/api/v1/canteens",
-    "/api/v1/pickup/board",
-    "/api/v1/promotions/coupons",
+    "/api/v1/pickup/public-board",
+    "/api/v1/board",
     "/api/v1/meal-plans",
   ];
   if (CANTEEN_ID) {

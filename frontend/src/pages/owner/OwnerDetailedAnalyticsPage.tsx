@@ -7,8 +7,11 @@ import {
   CheckCircle2,
   Clock,
   CreditCard,
+  Download,
+  FileSpreadsheet,
   Package,
   ShoppingBag,
+  Sparkles,
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
@@ -31,6 +34,7 @@ import {
 } from "recharts";
 import { getApiError, ownerApi } from "../../api/client";
 import type {
+  OwnerAdvancedResponse,
   OwnerDatePreset,
   OwnerOperationsResponse,
   OwnerOrdersResponse,
@@ -54,7 +58,7 @@ import {
 } from "./OwnerFormatters";
 import { OwnerLayout } from "./OwnerLayout";
 
-type AnalyticsSection = "revenue" | "products" | "orders" | "payments" | "operations";
+type AnalyticsSection = "revenue" | "products" | "orders" | "payments" | "operations" | "advanced";
 type RevenueGranularity = "daily" | "weekly" | "monthly";
 
 const DATE_PRESETS: { id: OwnerDatePreset; label: string }[] = [
@@ -72,6 +76,7 @@ const SECTIONS: { id: AnalyticsSection; label: string; icon: React.ComponentType
   { id: "orders", label: "Orders", icon: ShoppingBag },
   { id: "payments", label: "Payments", icon: CreditCard },
   { id: "operations", label: "Operations", icon: Activity },
+  { id: "advanced", label: "Advanced", icon: Sparkles },
 ];
 
 const EmptyBlock: React.FC<{ message?: string }> = ({ message = NO_DATA_LABEL }) => (
@@ -127,6 +132,7 @@ export const OwnerDetailedAnalyticsPage: React.FC = () => {
   const [customError, setCustomError] = useState<string | null>(null);
   const [granularity, setGranularity] = useState<RevenueGranularity>("daily");
   const [focusedProduct, setFocusedProduct] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<"pdf" | "excel" | null>(null);
 
   const buildQueryParams = () => {
     const params = new URLSearchParams();
@@ -179,6 +185,37 @@ export const OwnerDetailedAnalyticsPage: React.FC = () => {
     queryFn: async () => (await ownerApi.get(`/analytics/operations?${buildQueryParams()}`)).data,
   });
 
+  const advancedQuery = useQuery<OwnerAdvancedResponse>({
+    queryKey: ["owner-analytics-advanced", filterKey],
+    enabled: queryReady && section === "advanced",
+    staleTime: 20_000,
+    queryFn: async () => (await ownerApi.get(`/analytics/advanced?${buildQueryParams()}`)).data,
+  });
+
+  const handleExport = async (kind: "pdf" | "excel") => {
+    setExporting(kind);
+    try {
+      const qs = buildQueryParams();
+      const res = await ownerApi.get(`/analytics/export/${kind}${qs ? `?${qs}` : ""}`, { responseType: "blob" });
+      const blob = new Blob([res.data], {
+        type:
+          kind === "pdf"
+            ? "application/pdf"
+            : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `collegebites-owner-analytics-${filterKey.replace(/:/g, "-")}.${kind === "pdf" ? "pdf" : "xlsx"}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExporting(null);
+    }
+  };
+
   const activeQuery =
     section === "revenue"
       ? salesQuery
@@ -188,7 +225,9 @@ export const OwnerDetailedAnalyticsPage: React.FC = () => {
       ? ordersQuery
       : section === "payments"
       ? paymentsQuery
-      : opsQuery;
+      : section === "operations"
+      ? opsQuery
+      : advancedQuery;
 
   const revenueSeries = useMemo(() => {
     if (!salesQuery.data) return [];
@@ -237,14 +276,36 @@ export const OwnerDetailedAnalyticsPage: React.FC = () => {
         {/* Date Filters Card */}
         <section className="rounded-2xl border border-slate-200/90 bg-white p-3.5 sm:p-4 shadow-sm space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-              Date Filter (IST)
-            </span>
-            {activePeriod ? (
-              <span className="text-[11px] font-semibold text-slate-500">
-                {activePeriod.days_count} {activePeriod.days_count === 1 ? "day" : "days"}
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                Date Filter (IST)
               </span>
-            ) : null}
+              {activePeriod ? (
+                <span className="text-[11px] font-semibold text-slate-500">
+                  • {activePeriod.days_count} {activePeriod.days_count === 1 ? "day" : "days"}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!queryReady || exporting !== null}
+                onClick={() => void handleExport("pdf")}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {exporting === "pdf" ? "Exporting..." : "Export PDF"}
+              </button>
+              <button
+                type="button"
+                disabled={!queryReady || exporting !== null}
+                onClick={() => void handleExport("excel")}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" />
+                {exporting === "excel" ? "Exporting..." : "Export Excel"}
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-wrap gap-1.5">
@@ -315,7 +376,7 @@ export const OwnerDetailedAnalyticsPage: React.FC = () => {
         </section>
 
         {/* Compact Section Switcher */}
-        <nav aria-label="Analytics categories" className="grid grid-cols-2 min-[420px]:grid-cols-3 sm:grid-cols-5 gap-2">
+        <nav aria-label="Analytics categories" className="grid grid-cols-2 min-[420px]:grid-cols-3 sm:grid-cols-6 gap-2">
           {SECTIONS.map((s) => {
             const Icon = s.icon;
             const active = section === s.id;
@@ -980,6 +1041,65 @@ export const OwnerDetailedAnalyticsPage: React.FC = () => {
                   />
                 </div>
 
+                {/* Order Status Distribution Chart */}
+                {ordersQuery.data.status_breakdown.length > 0 && (
+                  <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm">
+                    <h3 className="text-sm font-extrabold text-slate-900 mb-3">Order Status Distribution</h3>
+                    <div className="h-[200px] w-full min-w-0">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={ordersQuery.data.status_breakdown}
+                          margin={{ top: 8, right: 12, left: -16, bottom: 2 }}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" strokeOpacity={0.7} vertical={false} />
+                          <XAxis
+                            dataKey="status"
+                            tick={{ fontSize: 10, fill: "#64748b", fontWeight: 600 }}
+                            tickLine={false}
+                            axisLine={{ stroke: "#e2e8f0" }}
+                          />
+                          <YAxis
+                            tick={{ fontSize: 11, fill: "#64748b", fontWeight: 600 }}
+                            tickLine={false}
+                            axisLine={false}
+                            allowDecimals={false}
+                            width={40}
+                          />
+                          <Tooltip
+                            content={({ active, payload }) => {
+                              if (!active || !payload?.length) return null;
+                              const pt = payload[0].payload;
+                              return (
+                                <OwnerChartTooltipCard
+                                  title={String(pt.status)}
+                                  subtitle="Order lifecycle state"
+                                  rows={[{ label: "Orders", value: formatCount(pt.count), color: "#76010d" }]}
+                                />
+                              );
+                            }}
+                          />
+                          <Bar dataKey="count" radius={[6, 6, 0, 0]} maxBarSize={38} isAnimationActive={false}>
+                            {ordersQuery.data.status_breakdown.map((entry, idx) => (
+                              <Cell
+                                key={entry.status}
+                                fill={
+                                  entry.status === "COMPLETED"
+                                    ? "#059669"
+                                    : entry.status === "CANCELLED" || entry.status === "REJECTED"
+                                    ? "#dc2626"
+                                    : entry.status === "PAYMENT_FAILED"
+                                    ? "#f59e0b"
+                                    : OWNER_CHART_PALETTE[idx % OWNER_CHART_PALETTE.length]
+                                }
+                              />
+                            ))}
+                          </Bar>
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   {/* Orders by Hour — Upgraded Dual Bar Chart */}
                   <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm">
@@ -1608,6 +1728,208 @@ export const OwnerDetailedAnalyticsPage: React.FC = () => {
                     ) : (
                       <EmptyBlock />
                     )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ================= 6. ADVANCED ANALYTICS (FORECAST, INVENTORY, WASTE, CUSTOMERS) ================= */}
+            {section === "advanced" && advancedQuery.data && (
+              <div className="space-y-4">
+                {/* Customer Activity (Strictly Anonymized) */}
+                <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm space-y-3">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900">Customer Activity (Anonymized)</h3>
+                    <p className="text-[11px] text-slate-500">
+                      Distinct customer engagement &amp; repeat ordering rate — zero personal PII exposed
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <StatTile
+                      label="Active Customers"
+                      value={formatCount(advancedQuery.data.customer_activity.active_registered_customers)}
+                      sublabel={`${formatCount(advancedQuery.data.customer_activity.guest_orders_count)} guest orders`}
+                      hasData={advancedQuery.data.customer_activity.has_data}
+                    />
+                    <StatTile
+                      label="New vs Returning"
+                      value={`${formatCount(advancedQuery.data.customer_activity.new_customers)} / ${formatCount(
+                        advancedQuery.data.customer_activity.returning_customers
+                      )}`}
+                      sublabel="First-time / Prior buyers"
+                      hasData={advancedQuery.data.customer_activity.active_registered_customers > 0}
+                    />
+                    <StatTile
+                      label="Repeat Order Rate"
+                      value={formatPercent(advancedQuery.data.customer_activity.repeat_rate_percent)}
+                      sublabel={`${formatCount(advancedQuery.data.customer_activity.repeat_customers_in_period)} ordered 2+ times`}
+                      hasData={advancedQuery.data.customer_activity.repeat_rate_percent !== null}
+                      tone="green"
+                    />
+                    <StatTile
+                      label="Avg Orders / Customer"
+                      value={
+                        advancedQuery.data.customer_activity.avg_orders_per_customer !== null
+                          ? String(advancedQuery.data.customer_activity.avg_orders_per_customer)
+                          : NO_DATA_LABEL
+                      }
+                      hasData={advancedQuery.data.customer_activity.avg_orders_per_customer !== null}
+                    />
+                  </div>
+                  {advancedQuery.data.customer_activity.has_data && (
+                    <div className="h-[200px] w-full min-w-0">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={advancedQuery.data.customer_activity.daily_active_customers}
+                          margin={{ top: 8, right: 8, left: -18, bottom: 2 }}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" strokeOpacity={0.7} vertical={false} />
+                          <XAxis dataKey="label" tick={{ fontSize: 11, fill: "#64748b" }} tickLine={false} interval="preserveStartEnd" />
+                          <YAxis tick={{ fontSize: 11, fill: "#64748b" }} tickLine={false} axisLine={false} allowDecimals={false} width={40} />
+                          <Tooltip
+                            content={({ active, payload }) => {
+                              if (!active || !payload?.length) return null;
+                              const pt = payload[0].payload;
+                              return (
+                                <OwnerChartTooltipCard
+                                  title={pt.label}
+                                  subtitle="Daily active buyers"
+                                  rows={[{ label: "Active Customers", value: formatCount(pt.active_customers), color: "#76010d" }]}
+                                />
+                              );
+                            }}
+                          />
+                          <Bar dataKey="active_customers" fill="#76010d" radius={[5, 5, 0, 0]} maxBarSize={28} isAnimationActive={false} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  )}
+                </div>
+
+                {/* Inventory Trends & Waste Analysis */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm space-y-3">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900">Inventory Trends</h3>
+                      <p className="text-[11px] text-slate-500">Live stock valuation, alerts &amp; consumption</p>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <StatTile
+                        label="Stock Valuation"
+                        value={formatINR(advancedQuery.data.inventory_trends.total_stock_valuation)}
+                        sublabel={`${formatCount(advancedQuery.data.inventory_trends.total_tracked_ingredients)} ingredients tracked`}
+                        hasData={advancedQuery.data.inventory_trends.has_data}
+                      />
+                      <StatTile
+                        label="Low Stock / Expiring"
+                        value={`${formatCount(advancedQuery.data.inventory_trends.low_stock_count)} / ${formatCount(
+                          advancedQuery.data.inventory_trends.expiring_soon_batches
+                        )}`}
+                        sublabel={`${formatCount(advancedQuery.data.inventory_trends.expired_batches)} expired batches`}
+                        hasData={advancedQuery.data.inventory_trends.has_data}
+                        tone={advancedQuery.data.inventory_trends.low_stock_count > 0 ? "amber" : "green"}
+                      />
+                    </div>
+                    {advancedQuery.data.inventory_trends.low_stock_items.length > 0 && (
+                      <div className="space-y-1.5 border-t border-slate-100 pt-2">
+                        <div className="text-[11px] font-bold text-slate-600">Low-Stock Watchlist</div>
+                        {advancedQuery.data.inventory_trends.low_stock_items.slice(0, 5).map((item) => (
+                          <div key={item.ingredient_name} className="flex items-center justify-between text-xs">
+                            <span className="truncate font-semibold text-slate-800">{item.ingredient_name}</span>
+                            <span className="shrink-0 font-bold text-amber-700">
+                              {item.current_quantity} / {item.reorder_level} {item.unit}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm space-y-3">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900">Waste Analysis</h3>
+                      <p className="text-[11px] text-slate-500">Recorded wastage events &amp; estimated cost (read-only)</p>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <StatTile
+                        label="Estimated Waste Cost"
+                        value={formatINR(advancedQuery.data.waste_analysis.estimated_waste_cost)}
+                        sublabel={`${formatCount(advancedQuery.data.waste_analysis.total_waste_events)} recorded events`}
+                        hasData={advancedQuery.data.waste_analysis.has_data}
+                        tone={advancedQuery.data.waste_analysis.total_waste_events > 0 ? "red" : "neutral"}
+                      />
+                      <StatTile
+                        label="Food / Ingredient Wasted"
+                        value={`${formatCount(advancedQuery.data.waste_analysis.prepared_food_wasted_portions)} / ${
+                          advancedQuery.data.waste_analysis.ingredient_wasted_quantity
+                        }`}
+                        sublabel="Prepared portions / Ingredient units"
+                        hasData={advancedQuery.data.waste_analysis.has_data}
+                      />
+                    </div>
+                    {advancedQuery.data.waste_analysis.top_wasted_items.length > 0 ? (
+                      <div className="space-y-1.5 border-t border-slate-100 pt-2">
+                        <div className="text-[11px] font-bold text-slate-600">Most Wasted Items</div>
+                        {advancedQuery.data.waste_analysis.top_wasted_items.slice(0, 5).map((w) => (
+                          <div key={`${w.source_type}-${w.item_name}`} className="flex items-center justify-between text-xs">
+                            <span className="truncate font-semibold text-slate-800">{w.item_name}</span>
+                            <span className="shrink-0 font-bold text-red-700">
+                              {formatINR(Number(w.estimated_loss))} ({w.total_quantity} {w.unit})
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <EmptyBlock message="No waste events recorded in this period" />
+                    )}
+                  </div>
+                </div>
+
+                {/* AI Demand Forecasting Summary (Honest Insufficient-Data Guard) */}
+                <div className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-4 shadow-sm space-y-3">
+                  <div>
+                    <h3 className="text-sm font-extrabold text-slate-900">AI Demand Forecasting Summary</h3>
+                    <p className="text-[11px] text-slate-500">
+                      Trained exclusively on verified historical cafeteria orders (minimum 7 sales days required)
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {advancedQuery.data.demand_forecasting.map((fc) => (
+                      <div key={fc.canteen_name} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-slate-900">{fc.canteen_name}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              fc.status === "ok"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : "bg-amber-100 text-amber-800"
+                            }`}
+                          >
+                            {fc.status === "ok" ? fc.active_model?.algorithm || "Active Model" : "Collecting History"}
+                          </span>
+                        </div>
+                        {fc.status === "ok" && fc.next_day_top_items.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {fc.next_day_top_items.map((item) => (
+                              <div key={item.food_item_name} className="flex items-center justify-between text-xs">
+                                <span className="truncate font-semibold text-slate-800">{item.food_item_name}</span>
+                                <span className="shrink-0 font-bold text-[#76010d]">
+                                  ~{item.predicted_quantity} predicted
+                                  {item.recommended_prep_quantity ? ` (prep ${item.recommended_prep_quantity})` : ""}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-xs text-slate-600">
+                            {fc.message ||
+                              `Insufficient historical data (${fc.historical_days_available ?? 0}/${
+                                fc.minimum_required_days ?? 7
+                              } sales days collected).`}
+                          </p>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 </div>
               </div>

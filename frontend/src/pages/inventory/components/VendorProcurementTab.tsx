@@ -860,7 +860,7 @@ export const VendorProcurementTab: React.FC<VendorProcurementTabProps> = ({
                       <span>{it.item_name} ({it.unit})</span>
                       <span>Ordered: {it.quantity_ordered} • Already Received: {it.quantity_received} • Open: {rem}</span>
                     </div>
-                    <div className="grid grid-cols-5 gap-1.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                       <div>
                         <label className="block text-[10px] font-bold text-emerald-800">Accepted Qty</label>
                         <Input
@@ -987,7 +987,7 @@ export const VendorProcurementTab: React.FC<VendorProcurementTabProps> = ({
                 <div className="text-sm font-extrabold text-amber-900">₹{vendorStatement.vendor.outstanding_balance}</div>
               </div>
             </div>
-            <div className="max-h-72 overflow-y-auto">
+            <div className="max-h-72 overflow-y-auto overflow-x-auto">
               <table className="w-full text-xs">
                 <thead className="bg-slate-100 text-left">
                   <tr>

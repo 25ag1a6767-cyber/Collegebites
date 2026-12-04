@@ -4,7 +4,7 @@ import { Counter, Rate, Trend } from "k6/metrics";
 
 /**
  * CollegeBites — Safe Production Read-Only Performance Test (Section 10)
- * Target: https://collegebites-alpha.vercel.app
+ * Target: https://collegebites-smart-campus.vercel.app
  * Constraints:
  *  - Strictly read-only confirmed public GET endpoints
  *  - Max 5 concurrent virtual users (1, 2, 3, 5 VUs)
@@ -13,7 +13,7 @@ import { Counter, Rate, Trend } from "k6/metrics";
  *  - Failure-rate guardrail: 2% (abortOnFail)
  */
 
-const BASE_URL = __ENV.BASE_URL || "https://collegebites-alpha.vercel.app";
+const BASE_URL = __ENV.BASE_URL || "https://collegebites-smart-campus.vercel.app";
 const VUS = parseInt(__ENV.TARGET_VUS || "1", 10);
 const DURATION = __ENV.DURATION || "15s";
 
@@ -37,9 +37,9 @@ const ENDPOINTS = [
   { name: "Backend_Health", path: "/health" },
   { name: "College_Settings", path: "/api/v1/canteens/college" },
   { name: "List_Canteens", path: "/api/v1/canteens" },
-  { name: "Public_Token_Board", path: "/api/v1/pickup/board" },
+  { name: "Public_Token_Board", path: "/api/v1/pickup/public-board" },
+  { name: "Public_Board_Alias", path: "/api/v1/board" },
   { name: "Menu_Allergens", path: "/api/v1/menus/allergens" },
-  { name: "Active_Coupons", path: "/api/v1/promotions/coupons" },
   { name: "Public_Meal_Plans", path: "/api/v1/meal-plans" },
   { name: "Public_College_Events", path: "/api/v1/events" },
 ];

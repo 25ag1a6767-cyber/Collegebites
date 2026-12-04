@@ -1,4 +1,12 @@
-from fastapi import APIRouter
+from typing import Optional
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.api.pickup.routes import get_public_pickup_board
+from app.schemas.operations import PublicPickupBoardResponse
 
 from app.api.admin.routes import router as admin_router
 from app.api.ai_assistant.routes import router as ai_assistant_router
@@ -76,3 +84,14 @@ api_router.include_router(forecasting_router)
 api_router.include_router(ai_assistant_router)
 api_router.include_router(campus_intelligence_router)
 api_router.include_router(command_center_router)
+
+
+@api_router.get("/board", response_model=PublicPickupBoardResponse, tags=["Pickup & Token Board"])
+def get_public_board_alias(
+    request: Request,
+    response: Response,
+    canteen_id: Optional[UUID] = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Canonical public PII-free pickup board alias matching the /board TV display route."""
+    return get_public_pickup_board(request=request, response=response, canteen_id=canteen_id, db=db)

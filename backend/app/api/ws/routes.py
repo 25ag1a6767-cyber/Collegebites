@@ -44,6 +44,8 @@ def _authenticate_jwt_from_ws(websocket: WebSocket) -> Optional[AuthenticatedPri
         payload = decode_token(token)
         if payload.get("type") != "access":
             return None
+        if payload.get("scope") == "owner_analytics":
+            return None
         user_id = UUID(payload["sub"])
         session_id = UUID(payload["sid"])
     except Exception:
@@ -65,6 +67,8 @@ def _authenticate_jwt_from_ws(websocket: WebSocket) -> Optional[AuthenticatedPri
         if not user or not user.is_active:
             return None
         roles, perms, assigned_canteen_id = load_user_roles_and_permissions(db, user.id)
+        if "COLLEGE_OWNER" in roles:
+            return None
         return AuthenticatedPrincipal(
             user=user,
             session_id=session_id,

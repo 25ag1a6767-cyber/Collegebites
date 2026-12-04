@@ -24,7 +24,7 @@ from app.core.permissions import (
     scoped_canteen_for_principal,
 )
 from app.core.rate_limit import limiter
-from app.services import campus_intelligence_service, voice_assistant_service
+from app.services import campus_intelligence_service, recommendation_service, voice_assistant_service
 
 router = APIRouter(prefix="/campus-intelligence", tags=["Smart Campus Intelligence (System A)"])
 
@@ -415,4 +415,20 @@ def get_voice_analytics(
     db: Session = Depends(get_db),
 ):
     return voice_assistant_service.get_voice_assistant_analytics(db, days=days)
+
+
+# --- Unified AI Operational Recommendations (Read-Only Decision Support) ---
+@router.get("/recommendations")
+def get_unified_recommendations(
+    canteen_id: Optional[UUID] = Query(default=None),
+    principal: AuthenticatedPrincipal = Depends(require_roles(*OPS_VIEW_ROLES)),
+    db: Session = Depends(get_db),
+):
+    eff_cid = (
+        canteen_id
+        if principal.has_role(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN)
+        else scoped_canteen_for_principal(principal, canteen_id)
+    )
+    return recommendation_service.generate_unified_recommendations(db, canteen_id=eff_cid)
+
 

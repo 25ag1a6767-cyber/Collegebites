@@ -13,7 +13,6 @@ export const ordersApi = {
       order_type?: "pickup" | "dine_in" | "walk_in" | "kiosk" | "qr_table";
       order_channel?: "web" | "mobile" | "qr" | "pos" | "kiosk";
       payment_method: "razorpay";
-      redeem_loyalty_points?: number;
       idempotency_key: string;
       guest_name?: string | null;
       guest_phone?: string | null;
@@ -47,5 +46,10 @@ export const ordersApi = {
   cancelOrder: async (orderId: string, reason: string, guestToken?: string) => {
     const suffix = guestToken ? `?guest_token=${encodeURIComponent(guestToken)}` : "";
     return (await mobileApi.post(`/orders/${encodeURIComponent(orderId)}/cancel${suffix}`, { reason })).data;
+  },
+
+  reorder: async (orderId: string, guestToken?: string) => {
+    const suffix = guestToken ? `?guest_token=${encodeURIComponent(guestToken)}` : "";
+    return (await mobileApi.post(`/orders/${encodeURIComponent(orderId)}/reorder${suffix}`, {})).data;
   },
 };

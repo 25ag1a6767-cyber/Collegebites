@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -21,20 +21,25 @@ from app.core.permissions import (
     require_roles,
     scoped_canteen_for_principal,
 )
+from app.core.rate_limit import limiter
 from app.core.time_utils import today_college
 from app.models.engagement import Rating, Review, SupportMessage, SupportTicket
 from app.models.menu import FoodItem
 from app.models.order import Order
+from app.services import feedback_service
 from app.services.audit_service import record_audit_log
 
 router = APIRouter(prefix="/support", tags=["Reviews & Support (No Refunds)"])
 
 
 class ReviewCreateIn(BaseModel):
-    food_item_id: UUID
+    food_item_id: Optional[UUID] = None
+    canteen_id: Optional[UUID] = None
     order_id: Optional[UUID] = None
     rating: int = Field(ge=1, le=5)
+    category: str = Field(default="food_quality", pattern="^(food_quality|service|hygiene|queue|general)$")
     comment: Optional[str] = Field(default=None, max_length=1000)
+    is_anonymous: bool = False
 
 
 class TicketCreateIn(BaseModel):
@@ -142,28 +147,56 @@ def create_review(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
     db: Session = Depends(get_db),
 ):
-    food = db.get(FoodItem, payload.food_item_id)
-    if not food:
-        raise HTTPException(status_code=404, detail="Food item not found")
+    food: Optional[FoodItem] = None
+    if payload.food_item_id is not None:
+        food = db.get(FoodItem, payload.food_item_id)
+        if not food:
+            raise HTTPException(status_code=404, detail="Food item not found")
+
+    order: Optional[Order] = None
     if payload.order_id:
         order = db.get(Order, payload.order_id)
         if not order or (order.customer_id and order.customer_id != principal.user.id):
             raise HTTPException(status_code=403, detail="Order does not belong to customer")
+
+    canteen_id = food.canteen_id if food else (order.canteen_id if order else payload.canteen_id)
+    if not canteen_id:
+        raise HTTPException(status_code=400, detail="Provide food_item_id, order_id, or canteen_id for feedback")
+
+    # Prevent duplicate review for the same order + item (or order-level review)
+    if payload.order_id:
+        dup_stmt = select(Review).where(
+            Review.user_id == principal.user.id,
+            Review.order_id == payload.order_id,
+        )
+        if food is not None:
+            dup_stmt = dup_stmt.where(Review.food_item_id == food.id)
+        else:
+            dup_stmt = dup_stmt.where(Review.food_item_id.is_(None))
+        if db.scalar(dup_stmt):
+            raise HTTPException(status_code=409, detail="Feedback has already been submitted for this order item")
+
+    sentiment_label, sentiment_score = feedback_service.analyze_feedback_sentiment(payload.rating, payload.comment)
     rev = Review(
         user_id=principal.user.id,
         order_id=payload.order_id,
-        food_item_id=food.id,
-        canteen_id=food.canteen_id,
+        food_item_id=food.id if food else None,
+        canteen_id=canteen_id,
         rating=payload.rating,
+        category=payload.category,
         comment=payload.comment,
+        sentiment=sentiment_label,
+        sentiment_score=sentiment_score,
+        is_anonymous=payload.is_anonymous,
     )
     db.add(rev)
     db.flush()
-    _recompute_food_rating(db, food.id)
+    if food is not None:
+        _recompute_food_rating(db, food.id)
     db.commit()
     db.refresh(rev)
-    invalidate_reports(food.canteen_id)
-    return rev
+    invalidate_reports(canteen_id)
+    return feedback_service.serialize_public_review(rev, food_name=food.name if food else None)
 
 
 @router.patch("/reviews/{review_id}/visibility")
@@ -179,7 +212,8 @@ def moderate_review_visibility(
     enforce_canteen_scope(principal, rev.canteen_id)
     rev.is_visible = payload.is_visible
     db.flush()
-    _recompute_food_rating(db, rev.food_item_id)
+    if rev.food_item_id:
+        _recompute_food_rating(db, rev.food_item_id)
     record_audit_log(
         db,
         action="support.review_moderated",
@@ -191,18 +225,38 @@ def moderate_review_visibility(
     db.commit()
     db.refresh(rev)
     invalidate_reports(rev.canteen_id)
-    return rev
+    return feedback_service.serialize_public_review(rev)
 
 
 @router.get("/items/{food_item_id}/reviews")
 def list_item_reviews(food_item_id: UUID, db: Session = Depends(get_db)):
-    return list(
+    food = db.get(FoodItem, food_item_id)
+    food_name = food.name if food else None
+    rows = list(
         db.scalars(
             select(Review)
             .where(Review.food_item_id == food_item_id, Review.is_visible.is_(True))
             .order_by(Review.created_at.desc())
             .limit(50)
         ).all()
+    )
+    return [feedback_service.serialize_public_review(r, food_name=food_name) for r in rows]
+
+
+@router.get("/admin/feedback-summary")
+def get_admin_feedback_summary(
+    canteen_id: Optional[UUID] = Query(default=None),
+    days: int = Query(default=30, ge=1, le=365),
+    include_hidden: bool = Query(default=True),
+    principal: AuthenticatedPrincipal = Depends(require_roles(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER)),
+    db: Session = Depends(get_db),
+):
+    eff_cid = scoped_canteen_for_principal(principal, canteen_id)
+    return feedback_service.build_admin_feedback_dashboard(
+        db,
+        canteen_id=eff_cid,
+        days=days,
+        include_hidden=include_hidden,
     )
 
 
@@ -213,9 +267,22 @@ def create_ticket(
     db: Session = Depends(get_db),
 ):
     canteen_id = payload.canteen_id
-    if payload.order_id and not canteen_id:
+    if payload.order_id:
         order = db.get(Order, payload.order_id)
-        if order:
+        if not order:
+            raise HTTPException(status_code=404, detail="Referenced order not found")
+        if principal:
+            is_staff = principal.has_role(ROLE_SUPER_ADMIN, ROLE_COLLEGE_ADMIN, ROLE_CANTEEN_MANAGER)
+            if not is_staff and order.customer_id and order.customer_id != principal.user.id:
+                raise HTTPException(status_code=403, detail="Referenced order does not belong to you")
+        else:
+            if order.customer_id is not None:
+                raise HTTPException(status_code=403, detail="Sign in to raise a ticket against a registered customer order")
+            if payload.guest_phone:
+                order_contact = (order.guest_phone or "").strip()
+                if order_contact and order_contact not in _guest_contact_candidates(payload.guest_phone):
+                    raise HTTPException(status_code=403, detail="Guest phone does not match the referenced order")
+        if not canteen_id:
             canteen_id = order.canteen_id
     tnum = f"SUP-{today_college().strftime('%Y%m%d')}-{uuid4().hex[:6].upper()}"
     ticket = SupportTicket(
@@ -272,7 +339,9 @@ def _guest_contact_candidates(raw: str) -> set[str]:
 
 
 @router.post("/tickets/guest/lookup")
+@limiter.limit("10/minute")
 def lookup_guest_tickets(
+    request: Request,
     payload: GuestTicketLookupIn,
     db: Session = Depends(get_db),
 ):
@@ -291,7 +360,9 @@ def lookup_guest_tickets(
 
 
 @router.post("/tickets/{ticket_id}/guest-thread")
+@limiter.limit("10/minute")
 def get_guest_ticket_thread(
+    request: Request,
     ticket_id: UUID,
     payload: GuestTicketLookupIn,
     db: Session = Depends(get_db),
@@ -313,7 +384,9 @@ def get_guest_ticket_thread(
 
 
 @router.post("/tickets/{ticket_id}/guest-messages")
+@limiter.limit("10/minute")
 def add_guest_ticket_message(
+    request: Request,
     ticket_id: UUID,
     payload: GuestTicketMessageIn,
     db: Session = Depends(get_db),

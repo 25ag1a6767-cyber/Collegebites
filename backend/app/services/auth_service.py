@@ -394,7 +394,13 @@ def login_college_owner(db: Session, data: LoginRequest, ip_address: Optional[st
     )
 
 
-def refresh_user_session(db: Session, raw_refresh_token: str, ip_address: Optional[str] = None) -> TokenResponse:
+def refresh_user_session(
+    db: Session,
+    raw_refresh_token: str,
+    ip_address: Optional[str] = None,
+    *,
+    require_owner_only: bool = False,
+) -> TokenResponse:
     try:
         payload = decode_token(raw_refresh_token)
     except jwt.PyJWTError as exc:
@@ -452,6 +458,8 @@ def refresh_user_session(db: Session, raw_refresh_token: str, ip_address: Option
     elif incoming_scope == OWNER_TOKEN_SCOPE:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Owner session no longer valid")
     else:
+        if require_owner_only:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="College Owner credentials required")
         next_scope = None
 
     new_refresh_jwt, new_jti, new_exp = create_refresh_token(
