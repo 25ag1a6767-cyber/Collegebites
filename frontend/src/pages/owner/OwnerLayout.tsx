@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, BarChart3, LayoutDashboard, LogOut, RefreshCw } from "lucide-react";
 import { ownerApi } from "../../api/client";
 import { BrandLogo } from "../../components/branding/BrandLogo";
-import { useToast } from "../../components/ui/Primitives";
+import { cn, useToast } from "../../components/ui/Primitives";
 import { useAppStore } from "../../store/useAppStore";
 
 interface OwnerLayoutProps {
@@ -15,6 +15,10 @@ interface OwnerLayoutProps {
   isRefreshing?: boolean;
   children: React.ReactNode;
 }
+
+const ICON = { size: 16, strokeWidth: 1.5 } as const;
+const FOCUS =
+  "focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-600";
 
 export const OwnerLayout: React.FC<OwnerLayoutProps> = ({
   title,
@@ -40,59 +44,64 @@ export const OwnerLayout: React.FC<OwnerLayoutProps> = ({
     }
     logout();
     qc.clear();
-    pushToast("Signed out successfully.", "info");
+    pushToast("Signed out", "info");
     navigate("/login", { replace: true });
   };
 
+  const desktopLink = (active: boolean) =>
+    cn(
+      "inline-flex h-10 items-center gap-2 rounded-lg px-3 text-sm font-medium transition-colors",
+      FOCUS,
+      active
+        ? "bg-neutral-100 text-neutral-900"
+        : "text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
+    );
+
+  const mobileLink = (active: boolean) =>
+    cn(
+      "flex flex-col items-center justify-center gap-1 py-3 text-xs font-medium transition-colors",
+      FOCUS,
+      active ? "text-neutral-900" : "text-neutral-500"
+    );
+
+  const iconButton = cn(
+    "inline-flex h-10 w-10 items-center justify-center rounded-lg border border-neutral-200 bg-white text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900",
+    FOCUS
+  );
+
   return (
-    <div className="min-h-screen w-full overflow-x-hidden bg-[#fdf8f0] text-slate-900 pb-20 md:pb-8">
-      <header className="sticky top-0 z-40 border-b border-[#76010d]/15 bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 px-3.5 py-3 sm:px-6">
-          <div className="flex min-w-0 items-center gap-2.5">
+    <div className="min-h-screen w-full overflow-x-hidden bg-neutral-50 pb-20 text-neutral-900 md:pb-8">
+      <header className="sticky top-0 z-40 border-b border-neutral-200 bg-white">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 px-4 py-3 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
             {backTo ? (
-              <Link
-                to={backTo}
-                aria-label="Back to Overview"
-                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 transition hover:border-[#76010d]/30 hover:bg-[#fdf8f0] hover:text-[#76010d]"
-              >
-                <ArrowLeft className="h-4 w-4" />
+              <Link to={backTo} aria-label="Back to overview" className={iconButton}>
+                <ArrowLeft {...ICON} />
               </Link>
             ) : (
-              <BrandLogo size="sm" />
+              <BrandLogo size="sm" className="rounded-lg border-neutral-200 bg-white shadow-none" />
             )}
             <div className="min-w-0">
-              <div className="truncate text-sm font-extrabold tracking-tight text-[#380106] sm:text-base">
-                {title}
-              </div>
-              <div className="truncate text-[11px] font-medium text-slate-500">
-                {subtitle || user?.full_name || "College Management"}
+              <div className="truncate text-base font-medium text-neutral-900">{title}</div>
+              <div className="truncate text-xs text-neutral-500">
+                {subtitle || user?.full_name || "College management"}
               </div>
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-            <nav aria-label="Owner Desktop Navigation" className="hidden md:flex items-center gap-1 mr-1">
-              <Link
-                to="/owner"
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition ${
-                  !isDetailed
-                    ? "bg-[#76010d] text-white shadow-sm"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                }`}
-              >
-                <LayoutDashboard className="h-3.5 w-3.5" />
+          <div className="flex shrink-0 items-center gap-2">
+            <nav aria-label="Owner desktop navigation" className="mr-2 hidden items-center gap-1 md:flex">
+              <Link to="/owner" aria-current={!isDetailed ? "page" : undefined} className={desktopLink(!isDetailed)}>
+                <LayoutDashboard {...ICON} />
                 Overview
               </Link>
               <Link
                 to="/owner/analytics"
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition ${
-                  isDetailed
-                    ? "bg-[#76010d] text-white shadow-sm"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                }`}
+                aria-current={isDetailed ? "page" : undefined}
+                className={desktopLink(isDetailed)}
               >
-                <BarChart3 className="h-3.5 w-3.5" />
-                More Analytics
+                <BarChart3 {...ICON} />
+                Detailed analytics
               </Link>
             </nav>
 
@@ -102,49 +111,46 @@ export const OwnerLayout: React.FC<OwnerLayoutProps> = ({
                 onClick={onRefresh}
                 disabled={isRefreshing}
                 aria-label="Refresh analytics"
-                title="Refresh live data"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:border-[#76010d]/30 hover:bg-[#fdf8f0] hover:text-[#76010d] disabled:opacity-50"
+                title="Refresh"
+                className={cn(iconButton, "disabled:opacity-50")}
               >
-                <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`} />
+                <RefreshCw {...ICON} className={isRefreshing ? "animate-spin" : ""} />
               </button>
             )}
 
             <button
               type="button"
               onClick={handleLogout}
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 transition hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+              className={cn(
+                "inline-flex h-10 items-center gap-2 rounded-lg border border-neutral-200 bg-white px-3 text-sm font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900",
+                FOCUS
+              )}
             >
-              <LogOut className="h-4 w-4" />
-              <span className="hidden sm:inline">Sign Out</span>
+              <LogOut {...ICON} />
+              <span className="hidden sm:inline">Sign out</span>
             </button>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-5xl px-3.5 py-4 sm:px-6 sm:py-6">{children}</main>
+      <main className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-6">{children}</main>
 
       <nav
-        aria-label="Owner Mobile Navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md shadow-[0_-4px_20px_rgba(15,23,42,0.06)] pb-[env(safe-area-inset-bottom)]"
+        aria-label="Owner mobile navigation"
+        className="fixed inset-x-0 bottom-0 z-40 border-t border-neutral-200 bg-white pb-[env(safe-area-inset-bottom)] md:hidden"
       >
         <div className="mx-auto grid max-w-md grid-cols-2">
-          <Link
-            to="/owner"
-            className={`flex flex-col items-center justify-center gap-1 py-2.5 text-xs font-bold transition ${
-              !isDetailed ? "text-[#76010d]" : "text-slate-500"
-            }`}
-          >
-            <LayoutDashboard className={`h-5 w-5 ${!isDetailed ? "stroke-[2.5]" : ""}`} />
+          <Link to="/owner" aria-current={!isDetailed ? "page" : undefined} className={mobileLink(!isDetailed)}>
+            <LayoutDashboard size={18} strokeWidth={1.5} />
             <span>Overview</span>
           </Link>
           <Link
             to="/owner/analytics"
-            className={`flex flex-col items-center justify-center gap-1 py-2.5 text-xs font-bold transition ${
-              isDetailed ? "text-[#76010d]" : "text-slate-500"
-            }`}
+            aria-current={isDetailed ? "page" : undefined}
+            className={mobileLink(isDetailed)}
           >
-            <BarChart3 className={`h-5 w-5 ${isDetailed ? "stroke-[2.5]" : ""}`} />
-            <span>More Analytics</span>
+            <BarChart3 size={18} strokeWidth={1.5} />
+            <span>Detailed analytics</span>
           </Link>
         </div>
       </nav>

@@ -6,6 +6,7 @@ import {
   formatINR,
   formatMinutes,
   formatPercent,
+  formatRupees,
   isCollegeOwnerUser,
 } from "../OwnerFormatters";
 
@@ -27,6 +28,12 @@ describe("OwnerFormatters", () => {
     expect(formatPercent(15.4, true)).toBe("+15.4%");
     expect(formatPercent(-8.2, true)).toBe("-8.2%");
     expect(formatMinutes(10.5)).toBe("10.5 min");
+  });
+
+  it("formats whole rupees without decimals", () => {
+    expect(formatRupees(215.5)).toBe("₹216");
+    expect(formatRupees(125000)).toBe("₹1,25,000");
+    expect(formatRupees(null)).toBe(NO_DATA_LABEL);
   });
 
   it("identifies COLLEGE_OWNER role accurately", () => {

@@ -18,6 +18,14 @@ export function formatINR(amount: number | null | undefined, symbol = "₹"): st
   return `${symbol}${formatted}`;
 }
 
+/** Whole-rupee format used on the Overview screen so every amount reads the same way. */
+export function formatRupees(amount: number | null | undefined, symbol = "₹"): string {
+  if (amount === null || amount === undefined || Number.isNaN(amount)) {
+    return NO_DATA_LABEL;
+  }
+  return `${symbol}${new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 }).format(amount)}`;
+}
+
 export function formatCompactINR(amount: number, symbol = "₹"): string {
   if (!Number.isFinite(amount)) return `${symbol}0`;
   const abs = Math.abs(amount);
