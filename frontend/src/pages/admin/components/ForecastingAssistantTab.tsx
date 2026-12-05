@@ -433,7 +433,7 @@ export const ForecastingAssistantTab: React.FC<Props> = ({
                         ? "bg-[#380106] text-white ml-8"
                         : m.blocked_action_attempted
                         ? "bg-red-50 border border-red-200 text-red-900 mr-8"
-                        : "bg-white border border-slate-200 text-slate-800 mr-8"
+                        : "bg-slate-50 border border-slate-200 text-slate-800 mr-8 shadow-sm"
                     }`}
                   >
                     {m.role === "assistant" && (
@@ -461,34 +461,162 @@ export const ForecastingAssistantTab: React.FC<Props> = ({
                         )}
                       </div>
                     )}
-                    <div className="mt-3 space-y-3 text-sm leading-7 text-slate-700 whitespace-pre-wrap break-words">
-  {String(m.content || m.answer || "")
-    .split("\n")
-    .map((line, index) => {
-      const text = line.trim();
+                    
+<div className="mt-3 space-y-3 text-sm leading-6 text-slate-700 break-words">
+  {(() => {
+    const lines = String(m.content || m.answer || "").split(/\r?\n/);
+    const elements: React.ReactNode[] = [];
 
-      if (!text) return null;
+    const renderInline = (value: string) =>
+      value.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, index) => {
+        if (part.startsWith("**") && part.endsWith("**")) {
+          return <strong key={index} className="font-semibold text-slate-900">
+            {part.slice(2, -2)}
+          </strong>;
+        }
 
-      if (/^#{1,3}\s/.test(text)) {
-        return (
-          <h4 key={index} className="font-semibold text-slate-900">
-            {text.replace(/^#{1,3}\s*/, "")}
+        if (part.startsWith("`") && part.endsWith("`")) {
+          return <code key={index} className="rounded bg-slate-100 px-1 py-0.5 text-blue-700">
+            {part.slice(1, -1)}
+          </code>;
+        }
+
+        return part;
+      });
+
+    const getCells = (line: string) =>
+      line.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
+
+    let i = 0;
+
+    while (i < lines.length) {
+      const text = lines[i].trim();
+
+      if (!text) {
+        i++;
+        continue;
+      }
+
+      // Markdown tables
+      if (
+        text.includes("|") &&
+        i + 1 < lines.length &&
+        /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(lines[i + 1].trim())
+      ) {
+        const headers = getCells(text);
+        i += 2;
+        const rows: string[][] = [];
+
+        while (i < lines.length && lines[i].trim().includes("|")) {
+          rows.push(getCells(lines[i]));
+          i++;
+        }
+
+        elements.push(
+          <div key={`table-${i}`} className="overflow-x-auto rounded-lg border border-slate-200">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-slate-100">
+                <tr>
+                  {headers.map((header, index) => (
+                    <th key={index} className="px-3 py-2 font-semibold text-slate-800">
+                      {renderInline(header)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row, rowIndex) => (
+                  <tr key={rowIndex} className="border-t border-slate-200">
+                    {headers.map((_, cellIndex) => (
+                      <td key={cellIndex} className="px-3 py-2">
+                        {renderInline(row[cellIndex] || "")}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+        continue;
+      }
+
+      // Headings
+      const heading = text.match(/^(#{1,3})\s+(.+)$/);
+      if (heading) {
+        elements.push(
+          <h4 key={i} className="pt-2 font-semibold text-base text-slate-900">
+            {renderInline(heading[2])}
           </h4>
         );
+        i++;
+        continue;
       }
 
-      if (/^[-•*]\s/.test(text)) {
-        return (
-          <p key={index} className="pl-3">
-            <span className="mr-2 text-blue-600">•</span>
-            {text.replace(/^[-•*]\s*/, "")}
-          </p>
+      // Bullet and numbered lists
+      const isBullet = /^[-*•]\s+/.test(text);
+      const isNumbered = /^\d+[.)]\s+/.test(text);
+
+      if (isBullet || isNumbered) {
+        const items: string[] = [];
+        const listType = isNumbered ? "numbered" : "bullet";
+
+        while (i < lines.length) {
+          const current = lines[i].trim();
+          const matches = listType === "numbered"
+            ? /^\d+[.)]\s+/.test(current)
+            : /^[-*•]\s+/.test(current);
+
+          if (!matches) break;
+
+          items.push(
+            current.replace(
+              listType === "numbered" ? /^\d+[.)]\s+/ : /^[-*•]\s+/,
+              ""
+            )
+          );
+          i++;
+        }
+
+        const ListTag = listType === "numbered" ? "ol" : "ul";
+
+        elements.push(
+          <ListTag
+            key={`list-${i}`}
+            className={`space-y-1 pl-6 ${listType === "numbered" ? "list-decimal" : "list-disc"}`}
+          >
+            {items.map((item, index) => (
+              <li key={index}>{renderInline(item)}</li>
+            ))}
+          </ListTag>
         );
+        continue;
       }
 
-      return <p key={index}>{text}</p>;
-    })}
+      // Notes and warnings
+      if (/^(note|warning|important|caution)\s*:/i.test(text)) {
+        elements.push(
+          <div key={i} className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900">
+            {renderInline(text)}
+          </div>
+        );
+        i++;
+        continue;
+      }
+
+      // Normal paragraphs
+      elements.push(
+        <p key={i} className="leading-6">
+          {renderInline(text)}
+        </p>
+      );
+      i++;
+    }
+
+    return elements;
+  })()}
 </div>
+
                     {m.role === "assistant" && m.limitations && (
                       <div className="text-[10px] text-slate-500 border-t border-slate-100 pt-1">
                         Note: {m.limitations}

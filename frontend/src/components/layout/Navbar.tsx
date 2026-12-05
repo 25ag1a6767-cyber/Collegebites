@@ -356,7 +356,7 @@ const NavbarContent: React.FC = () => {
                   )}
                 </Button>
                 {notifOpen && (
-                  <div className="absolute right-0 mt-2 w-[min(24rem,calc(100vw-1.5rem))] rounded-2xl border border-slate-200 bg-white p-3 shadow-xl z-50">
+                  <div className="fixed right-4 top-16 w-[min(24rem,calc(100vw-2rem))] rounded-2xl border border-slate-200 bg-white p-3 shadow-xl z-50">
                     <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2">
                       <span className="text-xs font-extrabold text-slate-900">Notifications ({unreadCount} unread)</span>
                       <div className="flex items-center gap-2">
