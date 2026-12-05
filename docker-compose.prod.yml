@@ -94,3 +94,4 @@ services:
 volumes:
   pg_prod_data:
   redis_prod_data:
+

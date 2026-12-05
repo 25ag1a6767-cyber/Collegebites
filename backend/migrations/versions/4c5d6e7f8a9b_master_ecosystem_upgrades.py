@@ -149,3 +149,4 @@ def downgrade() -> None:
         for col in ("acknowledged_by_user_id", "acknowledged_at"):
             if col in inc_cols:
                 op.drop_column("operational_incidents", col)
+
