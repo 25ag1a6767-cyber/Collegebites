@@ -1089,7 +1089,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
           </div>
         </section>
 
-        {/* ==================== SECTION 3: ORDER INTELLIGENCE & HEATMAP ==================== */}
+        {/* ====================SECTION 2: ORDER INTELLIGENCE & HEATMAP ==================== */}
         <section id="sec-orders" className="space-y-3">
           <h3 className={`text-sm font-extrabold flex items-center gap-2 ${headingText}`}>
             <ShoppingBag className="h-4 w-4 text-[#76010d]" /> 3. Order &amp; Peak Hour Intelligence
@@ -1149,7 +1149,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
           <div className="grid gap-4 lg:grid-cols-2">
             {/* Order Volume AreaChart */}
             <Card className={`p-4 ${cardCls}`}>
-              <h4 className={`font-bold text-sm mb-3 ${headingText}`}>Order Volume Trend (Completed vs Cancelled)</h4>
+              <h4 className={`font-bold text-sm mb-3 ${headingText}`}>Order Volume Trend (Total, Completed & Cancelled)</h4>
               <div className="h-60">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={report.sales?.daily_series || []}>
@@ -1396,7 +1396,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
             </Card>
 
             <Card className={`p-4 ${cardCls}`}>
-              <h4 className={`font-bold text-sm mb-3 ${headingText}`}>Orders &amp; Revenue by Food Category</h4>
+              <h4 className={`font-bold text-sm mb-3 ${headingText}`}>Orders &amp; Items Sold by Food Category</h4>
               {(report.sales?.category_sales || []).length === 0 ? (
                 <div className={`h-52 flex items-center justify-center text-xs ${mutedText}`}>
                   No category orders recorded in this window.
@@ -2023,7 +2023,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
           </div>
         </section>
 
-        {/* ==================== SECTION 6: OPERATIONAL INTELLIGENCE ==================== */}
+        {/* ==================== SECTION 3: OPERATIONAL INTELLIGENCE ==================== */}
         <section id="sec-ops" className="space-y-3">
           <h3 className={`text-sm font-extrabold flex items-center gap-2 ${headingText}`}>
             <Activity className="h-4 w-4 text-[#76010d]" /> 6. Operational, Kitchen, Stock &amp; Wastage Intelligence
@@ -2162,7 +2162,7 @@ export const BiAnalyticsPanel: React.FC<BiAnalyticsPanelProps> = memo(
           </div>
         </section>
 
-        {/* ==================== SECTION 7: BUSINESS INSIGHTS & RECOMMENDATIONS ==================== */}
+        {/* ==================== SECTION 5 : BUSINESS INSIGHTS & RECOMMENDATIONS ==================== */}
         <section id="sec-insights" className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className={`text-sm font-extrabold flex items-center gap-2 ${headingText}`}>
